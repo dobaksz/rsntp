@@ -1,67 +1,8 @@
 use crate::error::ProtocolError;
+use crate::ntp_time::NtpTimestamp;
 use std::convert::TryInto;
 use std::fmt::{Display, Formatter};
 use std::net::{IpAddr, SocketAddr};
-use std::ops::Sub;
-use std::time::SystemTime;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SntpTimestamp(u128);
-
-impl SntpTimestamp {
-    const UNIX_EPOCH: u128 = 2_208_988_800;
-
-    pub fn zero() -> SntpTimestamp {
-        SntpTimestamp(0)
-    }
-
-    pub fn from_systemtime(system_time: SystemTime) -> SntpTimestamp {
-        let duration_since_unix_epoch = system_time.duration_since(SystemTime::UNIX_EPOCH).unwrap();
-        let seconds = duration_since_unix_epoch.as_secs() as u128 + SntpTimestamp::UNIX_EPOCH;
-        let subsec_nanos =
-            ((duration_since_unix_epoch.subsec_nanos() as u128) << 32) / 1_000_000_000;
-
-        SntpTimestamp((seconds << 32) + subsec_nanos)
-    }
-
-    pub fn is_zero(&self) -> bool {
-        self.0 == 0
-    }
-
-    fn from_bytes(bytes: [u8; 8]) -> SntpTimestamp {
-        let timestamp = u64::from_be_bytes(bytes);
-
-        if (timestamp & 0x8000_0000_0000_0000) == 0 {
-            SntpTimestamp(timestamp as u128 + 0x0001_0000_0000_0000_0000)
-        } else {
-            SntpTimestamp(timestamp as u128)
-        }
-    }
-
-    fn to_bytes(self) -> [u8; 8] {
-        assert!(self.0 < 0x0002_0000_0000_0000_0000);
-
-        let timestamp = if self.0 < 0x0001_0000_0000_0000_0000 {
-            self.0 as u64
-        } else {
-            (self.0 & 0x7fff_ffff_ffff_ffff) as u64
-        };
-
-        timestamp.to_be_bytes()
-    }
-}
-
-impl Sub<SntpTimestamp> for SntpTimestamp {
-    type Output = f64;
-
-    fn sub(self, rhs: SntpTimestamp) -> Self::Output {
-        if self.0 >= rhs.0 {
-            (self.0 - rhs.0) as f64 / 4294967296.0
-        } else {
-            (rhs.0 - self.0) as f64 / -4294967296.0
-        }
-    }
-}
 
 /// Leap indicator
 ///
@@ -189,10 +130,10 @@ pub struct Packet {
     pub mode: Mode,
     pub stratum: u8,
     pub reference_identifier: ReferenceIdentifier,
-    pub reference_timestamp: SntpTimestamp,
-    pub originate_timestamp: SntpTimestamp,
-    pub receive_timestamp: SntpTimestamp,
-    pub transmit_timestamp: SntpTimestamp,
+    pub reference_timestamp: NtpTimestamp,
+    pub originate_timestamp: NtpTimestamp,
+    pub receive_timestamp: NtpTimestamp,
+    pub transmit_timestamp: NtpTimestamp,
 }
 
 impl Packet {
@@ -229,10 +170,10 @@ impl Packet {
             mode,
             stratum,
             reference_identifier,
-            reference_timestamp: SntpTimestamp::from_bytes(data[16..24].try_into().unwrap()),
-            originate_timestamp: SntpTimestamp::from_bytes(data[24..32].try_into().unwrap()),
-            receive_timestamp: SntpTimestamp::from_bytes(data[32..40].try_into().unwrap()),
-            transmit_timestamp: SntpTimestamp::from_bytes(data[40..48].try_into().unwrap()),
+            reference_timestamp: NtpTimestamp::from_be_bytes(data[16..24].try_into().unwrap()),
+            originate_timestamp: NtpTimestamp::from_be_bytes(data[24..32].try_into().unwrap()),
+            receive_timestamp: NtpTimestamp::from_be_bytes(data[32..40].try_into().unwrap()),
+            transmit_timestamp: NtpTimestamp::from_be_bytes(data[40..48].try_into().unwrap()),
         })
     }
 
@@ -248,10 +189,10 @@ impl Packet {
             "Reference identifier should be empty for client packets"
         );
 
-        binary[16..24].copy_from_slice(&self.reference_timestamp.to_bytes());
-        binary[24..32].copy_from_slice(&self.originate_timestamp.to_bytes());
-        binary[32..40].copy_from_slice(&self.receive_timestamp.to_bytes());
-        binary[40..48].copy_from_slice(&self.transmit_timestamp.to_bytes());
+        binary[16..24].copy_from_slice(&self.reference_timestamp.to_be_bytes());
+        binary[24..32].copy_from_slice(&self.originate_timestamp.to_be_bytes());
+        binary[32..40].copy_from_slice(&self.receive_timestamp.to_be_bytes());
+        binary[40..48].copy_from_slice(&self.transmit_timestamp.to_be_bytes());
 
         binary
     }
@@ -260,71 +201,6 @@ impl Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn zero_timestamp_converts_to_zero_raw() {
-        assert_eq!(
-            SntpTimestamp::zero().to_bytes(),
-            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-        );
-    }
-
-    #[test]
-    fn zero_timestamp_is_zero() {
-        assert!(SntpTimestamp::zero().is_zero());
-    }
-
-    #[test]
-    fn timestamp_created_from_bytes_converts_to_the_same_raw() {
-        let before_2036 = [0xc5, 0x02, 0x03, 0x4c, 0x36, 0xbb, 0xa9, 0x8e];
-        let after_2036 = [0x08, 0x1D, 0xD1, 0x80, 0x80, 0x00, 0x00, 0x00];
-
-        assert_eq!(
-            SntpTimestamp::from_bytes(before_2036).to_bytes(),
-            before_2036
-        );
-        assert_eq!(SntpTimestamp::from_bytes(after_2036).to_bytes(), after_2036);
-    }
-
-    #[test]
-    fn timestamp_from_systemtime_works_correctly() {
-        // 2004-09-27, 03:11:08
-        let before_2036 = SntpTimestamp::from_systemtime(
-            SystemTime::UNIX_EPOCH + Duration::new(1096254668, 213_800_999),
-        );
-        // 2040:06-01 08:00:00
-        let after_2036 = SntpTimestamp::from_systemtime(
-            SystemTime::UNIX_EPOCH + Duration::new(2222150400, 500_000_000),
-        );
-
-        assert_eq!(
-            before_2036.to_bytes(),
-            [0xc5, 0x02, 0x03, 0x4c, 0x36, 0xbb, 0xa9, 0x8a]
-        );
-
-        assert_eq!(
-            after_2036.to_bytes(),
-            [0x08, 0x1D, 0xD1, 0x80, 0x80, 0x00, 0x00, 0x00]
-        );
-    }
-
-    #[test]
-    fn subtracting_timestamps_works_correctly() {
-        let now = SystemTime::now();
-        let past = now - Duration::from_secs(3600);
-        let future = now + Duration::from_secs(3600);
-
-        let now_sntp = SntpTimestamp::from_systemtime(now);
-        let past_sntp = SntpTimestamp::from_systemtime(past);
-        let future_sntp = SntpTimestamp::from_systemtime(future);
-
-        assert_eq!(future_sntp - now_sntp, 3600.0);
-        assert_eq!(future_sntp - past_sntp, 7200.0);
-
-        assert_eq!(now_sntp - future_sntp, -3600.0);
-        assert_eq!(past_sntp - future_sntp, -7200.0);
-    }
 
     #[test]
     fn decoding_a_packet_works() {
@@ -347,19 +223,19 @@ mod tests {
 
         assert_eq!(
             packet.reference_timestamp,
-            SntpTimestamp::from_bytes([0xc5, 0x02, 0x02, 0xac, 0x41, 0x6e, 0x15, 0x87])
+            NtpTimestamp::from_be_bytes([0xc5, 0x02, 0x02, 0xac, 0x41, 0x6e, 0x15, 0x87])
         );
         assert_eq!(
             packet.originate_timestamp,
-            SntpTimestamp::from_bytes([0xc5, 0x02, 0x04, 0xec, 0xee, 0xd3, 0x3c, 0x52])
+            NtpTimestamp::from_be_bytes([0xc5, 0x02, 0x04, 0xec, 0xee, 0xd3, 0x3c, 0x52])
         );
         assert_eq!(
             packet.receive_timestamp,
-            SntpTimestamp::from_bytes([0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xd8, 0xd7, 0x9d])
+            NtpTimestamp::from_be_bytes([0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xd8, 0xd7, 0x9d])
         );
         assert_eq!(
             packet.transmit_timestamp,
-            SntpTimestamp::from_bytes([0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xdc, 0xb5, 0x78])
+            NtpTimestamp::from_be_bytes([0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xdc, 0xb5, 0x78])
         );
     }
 
@@ -425,16 +301,16 @@ mod tests {
             mode: Mode::Client,
             stratum: 0,
             reference_identifier: ReferenceIdentifier::Empty,
-            reference_timestamp: SntpTimestamp::from_bytes([
+            reference_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x02, 0xac, 0x41, 0x6e, 0x15, 0x87,
             ]),
-            originate_timestamp: SntpTimestamp::from_bytes([
+            originate_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x04, 0xec, 0xee, 0xd3, 0x3c, 0x52,
             ]),
-            receive_timestamp: SntpTimestamp::from_bytes([
+            receive_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xd8, 0xd7, 0x9d,
             ]),
-            transmit_timestamp: SntpTimestamp::from_bytes([
+            transmit_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xdc, 0xb5, 0x78,
             ]),
         };
@@ -457,16 +333,16 @@ mod tests {
             mode: Mode::Client,
             stratum: 0,
             reference_identifier: ReferenceIdentifier::ASCII("abcd".into()),
-            reference_timestamp: SntpTimestamp::from_bytes([
+            reference_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x02, 0xac, 0x41, 0x6e, 0x15, 0x87,
             ]),
-            originate_timestamp: SntpTimestamp::from_bytes([
+            originate_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x04, 0xec, 0xee, 0xd3, 0x3c, 0x52,
             ]),
-            receive_timestamp: SntpTimestamp::from_bytes([
+            receive_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xd8, 0xd7, 0x9d,
             ]),
-            transmit_timestamp: SntpTimestamp::from_bytes([
+            transmit_timestamp: NtpTimestamp::from_be_bytes([
                 0xc5, 0x02, 0x04, 0xeb, 0xd9, 0xdc, 0xb5, 0x78,
             ]),
         };

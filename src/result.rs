@@ -1,205 +1,6 @@
 use crate::clock::Clock;
-use crate::error::ConversionError;
+use crate::ntp_time::{NtpDate, NtpDuration};
 use crate::packet::{LeapIndicator, ReferenceIdentifier};
-use std::time::SystemTime;
-
-/// Represents a signed duration value.
-///
-/// It's main purpose is to store signed duration values which the [`std::time::Duration`] is not
-/// capable of, while making it possible to return a time-crate independent duration values
-/// (i.e. it works without any time crate support enabled).
-///
-/// It can be converted to a different duration representation, depending on the
-/// enabled time crate support or it has some methods to inspect its value directly.
-///
-/// If `time` crate support is enabled then it will have [`TryInto<time::Duration>`] implemented.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct SntpDuration(f64);
-
-impl SntpDuration {
-    pub(crate) fn from_secs_f64(secs: f64) -> SntpDuration {
-        SntpDuration(secs)
-    }
-
-    /// Returns with the absolute value of the duration
-    ///
-    /// As [`std::time::Duration`] cannot store signed values, the returned duration will always be
-    /// positive and will store the absolute value. This is a fallible conversion as there can be cases
-    /// when duration contains a non-convertible number.
-    ///
-    /// ```no_run
-    /// use rsntp::SntpClient;
-    ///
-    /// let client = SntpClient::new();
-    /// let result = client.synchronize("pool.ntp.org").unwrap();
-    /// let clock_offset_abs = result.clock_offset().abs_as_std_duration().unwrap().as_secs_f64();
-    /// let clock_offset = clock_offset_abs * result.clock_offset().signum() as f64;
-    ///
-    /// println!("Clock offset: {} seconds", clock_offset);
-    /// ```
-    pub fn abs_as_std_duration(&self) -> Result<std::time::Duration, ConversionError> {
-        std::time::Duration::try_from_secs_f64(self.0.abs()).map_err(|_| ConversionError::Overflow)
-    }
-
-    /// Returns with the sign of the duration
-    ///
-    /// Works similar way as `signum` methods for built-in types, returns with `1` if the
-    /// duration is positive or with `-1` if the duration is negative.
-    ///
-    /// ```no_run
-    /// use rsntp::SntpClient;
-    ///
-    /// let client = SntpClient::new();
-    /// let result = client.synchronize("pool.ntp.org").unwrap();
-    /// let clock_offset_abs = result.clock_offset().abs_as_std_duration().unwrap().as_secs_f64();
-    /// let clock_offset = clock_offset_abs * result.clock_offset().signum() as f64;
-    ///
-    /// println!("Clock offset: {} seconds", clock_offset);
-    /// ```
-    pub fn signum(&self) -> i32 {
-        self.0.signum() as i32
-    }
-
-    /// Returns with the number of seconds in this duration as a floating point number
-    ///
-    /// The returned value will have a proper sign, i.e. it will be negative if the
-    /// stored duration is negative.
-    ///
-    /// ```no_run
-    /// use rsntp::SntpClient;
-    ///
-    /// let client = SntpClient::new();
-    /// let result = client.synchronize("pool.ntp.org").unwrap();
-    ///
-    /// println!("Clock offset: {} seconds", result.clock_offset().as_secs_f64());
-    /// ```
-    pub fn as_secs_f64(&self) -> f64 {
-        self.0
-    }
-
-    /// Convert instance to [`time::Duration`]
-    ///
-    /// Convenience wrapper for [`TryInto<time::Duration>::try_into`] to avoid
-    /// type annotations.
-    #[cfg(feature = "time")]
-    pub fn into_time_duration(self) -> Result<time::Duration, ConversionError> {
-        self.try_into()
-    }
-}
-
-#[cfg(feature = "time")]
-impl TryInto<time::Duration> for SntpDuration {
-    type Error = ConversionError;
-
-    fn try_into(self) -> Result<time::Duration, ConversionError> {
-        Ok(time::Duration::seconds_f64(self.0))
-    }
-}
-
-/// Represents a date and time
-///
-/// It's main purpose is to have a wrapper for different date and time representations, which
-/// is usable regadless of the enabled time crate support.
-///
-/// It can be inspected directly, but there is no built-in timezone conversion, it will
-/// always return with UTC timestamps. If you need timezone support then you have to use
-/// the `time` crate for conversion.
-///
-/// The conversions return with the current synchronized time at the moment of the conversion, i.e.
-/// converting the same instance later returns with a later time. The elapsed time since the
-/// synchronization is measured with the steady clock, so system clock changes do not affect it.
-///
-/// If `time` crate support is enabled then it will have [`TryInto<time::OffsetDateTime>`] implemented.
-#[derive(Clone, Copy)]
-pub struct SntpDateTime {
-    clock: Clock,
-    offset: SntpDuration,
-}
-
-// The clock is an internal detail, so it is left out of the debug output
-impl std::fmt::Debug for SntpDateTime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SntpDateTime")
-            .field("offset", &self.offset)
-            .finish()
-    }
-}
-
-impl SntpDateTime {
-    pub(crate) fn new(clock: Clock, offset: SntpDuration) -> SntpDateTime {
-        SntpDateTime { clock, offset }
-    }
-
-    fn corrected(&self) -> Result<SystemTime, ConversionError> {
-        let local_now = self.clock.now();
-        let offset_abs = self.offset.abs_as_std_duration()?;
-
-        if self.offset.signum() >= 0 {
-            local_now.checked_add(offset_abs)
-        } else {
-            local_now.checked_sub(offset_abs)
-        }
-        .ok_or(ConversionError::Overflow)
-    }
-
-    /// Returns with the duration since Unix epoch i.e. Unix timestamp
-    ///
-    /// Then conversion can fail in cases like internal overflow or when
-    /// the date is not representable with a Unix timestamp (like it is
-    /// before Unix epoch).
-    ///
-    /// ```no_run
-    /// use rsntp::SntpClient;
-    ///
-    /// let client = SntpClient::new();
-    /// let result = client.synchronize("pool.ntp.org").unwrap();
-    ///
-    /// let unix_timetamp_utc = result.datetime().unix_timestamp().unwrap();
-    /// ```
-    pub fn unix_timestamp(&self) -> Result<std::time::Duration, ConversionError> {
-        self.corrected()?
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|_| ConversionError::Overflow)
-    }
-
-    /// Convert instance to [`std::time::SystemTime`].
-    ///
-    /// Convenience wrapper for [`TryInto<std::time::SystemTime>::try_into`]
-    /// to avoid type annotations.
-    pub fn into_system_time(self) -> Result<std::time::SystemTime, ConversionError> {
-        self.try_into()
-    }
-
-    /// Convert instance to [`time::OffsetDateTime`].
-    ///
-    /// Convenience wrapper for [`TryInto<time::OffsetDateTime>::try_into`]
-    /// to avoid type annotations.
-    #[cfg(feature = "time")]
-    pub fn into_offset_date_time(self) -> Result<time::OffsetDateTime, ConversionError> {
-        self.try_into()
-    }
-}
-
-impl TryInto<std::time::SystemTime> for SntpDateTime {
-    type Error = ConversionError;
-
-    fn try_into(self) -> Result<std::time::SystemTime, ConversionError> {
-        self.corrected()
-    }
-}
-
-#[cfg(feature = "time")]
-impl TryInto<time::OffsetDateTime> for SntpDateTime {
-    type Error = ConversionError;
-
-    fn try_into(self) -> Result<time::OffsetDateTime, ConversionError> {
-        let time_offset: time::Duration = self.offset.try_into()?;
-
-        time::OffsetDateTime::from(self.clock.now())
-            .checked_add(time_offset)
-            .ok_or(ConversionError::Overflow)
-    }
-}
 
 /// Results of a synchronization.
 ///
@@ -208,8 +9,8 @@ impl TryInto<time::OffsetDateTime> for SntpDateTime {
 /// knwoledge about  SNTP protocol internals.
 #[derive(Clone)]
 pub struct SynchronizationResult {
-    clock_offset_s: f64,
-    round_trip_delay_s: f64,
+    clock_offset: NtpDuration,
+    round_trip_delay: NtpDuration,
     reference_identifier: ReferenceIdentifier,
     leap_indicator: LeapIndicator,
     stratum: u8,
@@ -220,8 +21,8 @@ pub struct SynchronizationResult {
 impl std::fmt::Debug for SynchronizationResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SynchronizationResult")
-            .field("clock_offset_s", &self.clock_offset_s)
-            .field("round_trip_delay_s", &self.round_trip_delay_s)
+            .field("clock_offset", &self.clock_offset)
+            .field("round_trip_delay", &self.round_trip_delay)
             .field("reference_identifier", &self.reference_identifier)
             .field("leap_indicator", &self.leap_indicator)
             .field("stratum", &self.stratum)
@@ -231,16 +32,16 @@ impl std::fmt::Debug for SynchronizationResult {
 
 impl SynchronizationResult {
     pub(crate) fn new(
-        clock_offset_s: f64,
-        round_trip_delay_s: f64,
+        clock_offset: NtpDuration,
+        round_trip_delay: NtpDuration,
         reference_identifier: ReferenceIdentifier,
         leap_indicator: LeapIndicator,
         stratum: u8,
         clock: Clock,
     ) -> SynchronizationResult {
         SynchronizationResult {
-            clock_offset_s,
-            round_trip_delay_s,
+            clock_offset,
+            round_trip_delay,
             reference_identifier,
             leap_indicator,
             stratum,
@@ -261,10 +62,13 @@ impl SynchronizationResult {
     /// let client = SntpClient::new();
     /// let result = client.synchronize("pool.ntp.org").unwrap();
     ///
-    /// println!("Clock offset: {}", result.clock_offset().as_secs_f64());
+    /// let clock_offset = result.clock_offset();
+    /// let sign = if clock_offset.signum() < 0 { "-" } else { "" };
+    ///
+    /// println!("Clock offset: {sign}{:?}", clock_offset.abs_as_std_duration());
     /// ```
-    pub fn clock_offset(&self) -> SntpDuration {
-        SntpDuration::from_secs_f64(self.clock_offset_s)
+    pub fn clock_offset(&self) -> NtpDuration {
+        self.clock_offset
     }
 
     /// Returns with the round trip delay
@@ -281,10 +85,10 @@ impl SynchronizationResult {
     /// let client = SntpClient::new();
     /// let result = client.synchronize("pool.ntp.org").unwrap();
     ///
-    /// println!("RTT: {} ms", result.round_trip_delay().as_secs_f64() * 1000.0);
+    /// println!("RTT: {:?}", result.round_trip_delay().abs_as_std_duration());
     /// ```
-    pub fn round_trip_delay(&self) -> SntpDuration {
-        SntpDuration::from_secs_f64(self.round_trip_delay_s)
+    pub fn round_trip_delay(&self) -> NtpDuration {
+        self.round_trip_delay
     }
 
     /// Returns with the server reference identifier.
@@ -313,7 +117,8 @@ impl SynchronizationResult {
     /// The local time is the time of the synchronization plus the time elapsed since then, measured
     /// with the steady clock, so changes to the system clock after synchronization do not affect it.
     ///
-    /// The returned value calculates the current time when it is converted, see [`SntpDateTime`].
+    /// The time is calculated when this method is called, so calling it again later returns with
+    /// a later time.
     ///
     /// # Example
     ///
@@ -326,8 +131,8 @@ impl SynchronizationResult {
     ///
     /// let unix_timetamp_utc = result.datetime().unix_timestamp().unwrap();
     /// ```
-    pub fn datetime(&self) -> SntpDateTime {
-        SntpDateTime::new(self.clock, self.clock_offset())
+    pub fn datetime(&self) -> NtpDate {
+        NtpDate::from_system_time(self.clock.now()) + self.clock_offset
     }
 
     /// Returns with the leap indicator
@@ -384,160 +189,15 @@ impl SynchronizationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn sntp_duration_as_secs_f64_works() {
-        let positive_duration = SntpDuration::from_secs_f64(3600.0);
-        let negative_duration = SntpDuration::from_secs_f64(-3600.0);
-
-        assert_eq!(positive_duration.as_secs_f64(), 3600.0);
-        assert_eq!(negative_duration.as_secs_f64(), -3600.0);
-    }
-
-    #[test]
-    fn sntp_duration_abs_and_signum_works() {
-        let positive_duration = SntpDuration::from_secs_f64(3600.0);
-        let negative_duration = SntpDuration::from_secs_f64(-3600.0);
-
-        assert_eq!(
-            positive_duration.abs_as_std_duration().unwrap(),
-            std::time::Duration::from_secs(3600)
-        );
-        assert_eq!(
-            negative_duration.abs_as_std_duration().unwrap(),
-            std::time::Duration::from_secs(3600)
-        );
-
-        assert_eq!(positive_duration.signum(), 1);
-        assert_eq!(negative_duration.signum(), -1);
-    }
-
-    #[test]
-    fn sntp_duration_abs_fails_on_overflow() {
-        let duration = SntpDuration::from_secs_f64(2e19);
-
-        assert!(duration.abs_as_std_duration().is_err());
-    }
-
-    #[cfg(feature = "time")]
-    #[test]
-    fn sntp_duration_converting_to_time_duration_works() {
-        let positive_duration = SntpDuration::from_secs_f64(3600.0);
-        let negative_duration = SntpDuration::from_secs_f64(-3600.0);
-
-        let positive_time: time::Duration = positive_duration.try_into().unwrap();
-        let negative_time: time::Duration = negative_duration.try_into().unwrap();
-
-        assert_eq!(positive_time, time::Duration::hours(1));
-        assert_eq!(negative_time, time::Duration::hours(-1));
-    }
-
-    #[test]
-    fn sntp_date_time_unix_timestamp_works() {
-        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let steady_time = Instant::now();
-        let clock = Clock::new(system_time, steady_time);
-        let positive = SntpDateTime::new(clock, SntpDuration::from_secs_f64(5.0));
-        let negative = SntpDateTime::new(clock, SntpDuration::from_secs_f64(-5.0));
-
-        let positive_timestamp = positive.unix_timestamp().unwrap();
-        let negative_timestamp = negative.unix_timestamp().unwrap();
-        let elapsed = steady_time.elapsed();
-
-        assert!(positive_timestamp >= Duration::from_secs(1_000_005));
-        assert!(positive_timestamp <= Duration::from_secs(1_000_005) + elapsed);
-        assert!(negative_timestamp >= Duration::from_secs(999_995));
-        assert!(negative_timestamp <= Duration::from_secs(999_995) + elapsed);
-    }
-
-    #[test]
-    fn sntp_date_time_unix_timestamp_fails_before_epoch() {
-        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let clock = Clock::new(system_time, Instant::now());
-        let datetime = SntpDateTime::new(clock, SntpDuration::from_secs_f64(-2_000_000.0));
-
-        assert!(datetime.unix_timestamp().is_err());
-    }
-
-    #[test]
-    fn sntp_date_time_converting_to_system_time_works() {
-        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let steady_time = Instant::now();
-        let clock = Clock::new(system_time, steady_time);
-        let positive = SntpDateTime::new(clock, SntpDuration::from_secs_f64(3600.0));
-        let negative = SntpDateTime::new(clock, SntpDuration::from_secs_f64(-3600.0));
-
-        let positive_converted = positive.into_system_time().unwrap();
-        let negative_converted = negative.into_system_time().unwrap();
-        let elapsed = steady_time.elapsed();
-
-        let positive_expected = system_time + Duration::from_secs(3600);
-        let negative_expected = system_time - Duration::from_secs(3600);
-        assert!(positive_converted >= positive_expected);
-        assert!(positive_converted <= positive_expected + elapsed);
-        assert!(negative_converted >= negative_expected);
-        assert!(negative_converted <= negative_expected + elapsed);
-    }
-
-    #[test]
-    fn sntp_date_time_converting_to_system_time_fails_for_nan() {
-        let clock = Clock::new(SystemTime::UNIX_EPOCH, Instant::now());
-        let datetime = SntpDateTime::new(clock, SntpDuration::from_secs_f64(f64::NAN));
-
-        assert!(datetime.into_system_time().is_err());
-    }
-
-    #[test]
-    fn sntp_date_time_follows_steady_clock() {
-        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let steady_time = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
-        let clock = Clock::new(system_time, steady_time);
-        let datetime = SntpDateTime::new(clock, SntpDuration::from_secs_f64(5.0));
-
-        let timestamp = datetime.unix_timestamp().unwrap();
-        let elapsed = steady_time.elapsed();
-
-        assert!(timestamp >= Duration::from_secs(1_000_015));
-        assert!(timestamp <= Duration::from_secs(1_000_005) + elapsed);
-    }
-
-    #[test]
-    fn sntp_date_time_advances_between_conversions() {
-        let clock = Clock::new(SystemTime::UNIX_EPOCH, Instant::now());
-        let datetime = SntpDateTime::new(clock, SntpDuration::from_secs_f64(0.0));
-
-        let converted_1 = datetime.into_system_time().unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        let converted_2 = datetime.into_system_time().unwrap();
-
-        assert!(converted_2.duration_since(converted_1).unwrap() >= Duration::from_millis(10));
-    }
-
-    #[cfg(feature = "time")]
-    #[test]
-    fn sntp_date_time_converting_to_time_offset_datetime_works() {
-        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let steady_time = Instant::now();
-        let clock = Clock::new(system_time, steady_time);
-        let datetime = SntpDateTime::new(clock, SntpDuration::from_secs_f64(-0.1));
-
-        let converted: time::OffsetDateTime = datetime.try_into().unwrap();
-        let elapsed = steady_time.elapsed();
-
-        let converted = SystemTime::from(converted);
-        let expected = system_time - Duration::from_millis(100);
-        assert!(converted >= expected);
-        assert!(converted <= expected + elapsed);
-    }
+    use std::time::{Duration, Instant, SystemTime};
 
     #[test]
     fn synchronization_result_datetime_follows_steady_clock() {
         let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let steady_time = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
         let result = SynchronizationResult::new(
-            5.0,
-            0.1,
+            NtpDuration::from_secs(5),
+            NtpDuration::from_raw(1 << 28),
             ReferenceIdentifier::Empty,
             LeapIndicator::NoWarning,
             1,
@@ -549,5 +209,62 @@ mod tests {
 
         assert!(timestamp >= Duration::from_secs(1_000_015));
         assert!(timestamp <= Duration::from_secs(1_000_005) + elapsed);
+    }
+
+    #[test]
+    fn synchronization_result_datetime_applies_negative_offset() {
+        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let steady_time = Instant::now();
+        let result = SynchronizationResult::new(
+            -NtpDuration::from_secs(3600),
+            NtpDuration::ZERO,
+            ReferenceIdentifier::Empty,
+            LeapIndicator::NoWarning,
+            1,
+            Clock::new(system_time, steady_time),
+        );
+
+        let converted = result.datetime().into_system_time().unwrap();
+        let elapsed = steady_time.elapsed();
+
+        let expected = system_time - Duration::from_secs(3600);
+        assert!(converted >= expected);
+        assert!(converted <= expected + elapsed);
+    }
+
+    #[test]
+    fn synchronization_result_datetime_advances_between_calls() {
+        let result = SynchronizationResult::new(
+            NtpDuration::ZERO,
+            NtpDuration::ZERO,
+            ReferenceIdentifier::Empty,
+            LeapIndicator::NoWarning,
+            1,
+            Clock::new(SystemTime::UNIX_EPOCH, Instant::now()),
+        );
+
+        let datetime_1 = result.datetime();
+        std::thread::sleep(Duration::from_millis(10));
+        let datetime_2 = result.datetime();
+
+        assert!(
+            datetime_2.checked_duration_since(datetime_1).unwrap()
+                >= NtpDuration::from_raw((1 << 32) / 100)
+        );
+    }
+
+    #[test]
+    fn synchronization_result_returns_durations() {
+        let result = SynchronizationResult::new(
+            NtpDuration::from_raw(-5),
+            NtpDuration::from_raw(7),
+            ReferenceIdentifier::Empty,
+            LeapIndicator::NoWarning,
+            1,
+            Clock::new(SystemTime::UNIX_EPOCH, Instant::now()),
+        );
+
+        assert_eq!(result.clock_offset(), NtpDuration::from_raw(-5));
+        assert_eq!(result.round_trip_delay(), NtpDuration::from_raw(7));
     }
 }

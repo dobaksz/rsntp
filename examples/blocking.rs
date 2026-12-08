@@ -2,13 +2,15 @@ fn main() {
     let client = rsntp::SntpClient::new();
     let time_info = client.synchronize("pool.ntp.org").unwrap();
 
+    let clock_offset = time_info.clock_offset();
+    let sign = if clock_offset.signum() < 0 { "-" } else { "" };
     println!(
-        "Clock offset: {} ms",
-        time_info.clock_offset().as_secs_f64() * 1000.0
+        "Clock offset: {sign}{:?}",
+        clock_offset.abs_as_std_duration()
     );
     println!(
-        "Round trip delay: {} ms",
-        time_info.round_trip_delay().as_secs_f64() * 1000.0
+        "Round trip delay: {:?}",
+        time_info.round_trip_delay().abs_as_std_duration()
     );
     println!(
         "Server UTC UNIX timestamp: {}",

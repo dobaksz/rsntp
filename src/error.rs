@@ -124,6 +124,8 @@ pub enum ProtocolError {
     ServerNotSynchronized,
     /// Server reply contains invalid reference identifier
     InvalidReferenceIdentifier,
+    /// Server reply contains timestamps which result in an out of range round trip delay
+    TimestampOverflow,
     /// Kiss-o'-Death packet received. KoD indicates that the server rejected the request and generally
     /// means that the client should stop sending request to the server.
     KissODeath(KissCode),
@@ -160,6 +162,12 @@ impl Display for ProtocolError {
             }
             ProtocolError::InvalidReferenceIdentifier => {
                 write!(f, "Server reply contains invalid reference identifier")
+            }
+            ProtocolError::TimestampOverflow => {
+                write!(
+                    f,
+                    "Server reply contains timestamps which result in an out of range round trip delay"
+                )
             }
             ProtocolError::KissODeath(code) => {
                 write!(f, "Kiss-o'-Death packet received: {code}")

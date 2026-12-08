@@ -1,6 +1,9 @@
 # Changlelog
 
 ## Unreleased
+- **Breaking:** time values are computed with exact integer arithmetic in NTP resolution (2^-32 s) instead of `f64`. `SntpDuration` is replaced by `NtpDuration` and `SntpDateTime` by `NtpDate`; `NtpTimestamp` (the wire format) is added. `datetime()` now returns the synchronized time at the moment of the call instead of a value that is evaluated at each conversion. `NtpDuration::abs_as_std_duration()` and the conversion to `time::Duration` can no longer fail; `as_secs_f64()` is removed, use `abs_as_std_duration()` with `signum()` instead
+- Clock offset and round trip delay use RFC 5905 era-independent timestamp differences, so they are correct across the 2036 NTP era rollover; `NtpTimestamp::to_date_near()` resolves the era of a wire timestamp
+- Replies whose timestamps would overflow the round trip delay are rejected with the new `ProtocolError::TimestampOverflow`
 - **Breaking:** removed `chrono` support, as the crate is unmaintained: the `chrono` feature (previously enabled by default), `SntpDateTime::into_chrono_datetime()`, `SntpDuration::into_chrono_duration()` and the `chrono` `TryInto` implementations are gone. Use `into_system_time()` or the optional `time` feature instead
 - System time is read only once per synchronization, elapsed time is measured with the steady clock, so system clock changes no longer affect the result
 

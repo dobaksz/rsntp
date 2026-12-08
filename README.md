@@ -50,6 +50,18 @@ async fn current_time() -> SystemTime {
 
 ## API changes in version 5.0
 
+Time values are now computed with exact integer arithmetic in NTP resolution (2^-32 seconds)
+instead of `f64`. `SntpDuration` and `SntpDateTime` are replaced by `NtpDuration` and `NtpDate`,
+and the wire format timestamp is available as `NtpTimestamp`:
+
+* `clock_offset()` and `round_trip_delay()` return `NtpDuration`. `signum()` and
+  `abs_as_std_duration()` are still available, the latter can no longer fail. `as_secs_f64()` is
+  removed, use `abs_as_std_duration()` with `signum()` instead. The conversion to
+  `time::Duration` is now infallible (`From` instead of `TryInto`).
+* `datetime()` returns `NtpDate`, the synchronized time at the moment of the call. Call
+  `datetime()` again to get a later time, instead of converting the same value again.
+  `into_system_time()`, `unix_timestamp()` and `into_offset_date_time()` are still available.
+
 Support for the `chrono` crate was removed, because it is unmaintained. The `chrono` feature,
 `SntpDateTime::into_chrono_datetime()`, `SntpDuration::into_chrono_duration()` and the
 corresponding `TryInto` implementations are gone. If you still need `chrono` types, convert
@@ -57,14 +69,15 @@ through `std::time::SystemTime`, which `chrono` supports out of the box:
 
 ```rust
 let datetime: chrono::DateTime<chrono::Utc> = result.datetime().into_system_time()?.into();
-let clock_offset = chrono::Duration::milliseconds((result.clock_offset().as_secs_f64() * 1000.0) as i64);
+let clock_offset = chrono::Duration::from_std(result.clock_offset().abs_as_std_duration())?
+    * result.clock_offset().signum();
 ```
 
 ## Support for the `time` crate
 
-`SynchronizationResult` returns time and date data in crate-independent wrapper types
-(`SntpDateTime` and `SntpDuration`), which can be converted to `std::time` types. Conversion to
-the types of the `time` crate can be enabled with the `time` feature:
+`SynchronizationResult` returns time and date data in crate-independent types (`NtpDate` and
+`NtpDuration`), which can be converted to `std::time` types. Conversion to the types of the `time`
+crate can be enabled with the `time` feature:
 
 ```toml
 [dependencies]

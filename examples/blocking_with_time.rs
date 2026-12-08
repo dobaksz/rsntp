@@ -6,10 +6,10 @@ fn time_example() {
     let client = rsntp::SntpClient::new();
     let time_info = client.synchronize("pool.ntp.org").unwrap();
 
-    let clock_offset: Duration = time_info.clock_offset().try_into().unwrap();
+    let clock_offset: Duration = time_info.clock_offset().into();
     println!("Clock offset: {clock_offset}");
 
-    let round_trip_delay: Duration = time_info.round_trip_delay().try_into().unwrap();
+    let round_trip_delay: Duration = time_info.round_trip_delay().into();
     println!("Round trip delay: {round_trip_delay}");
 
     let datetime_utc: OffsetDateTime = time_info.datetime().try_into().unwrap();
