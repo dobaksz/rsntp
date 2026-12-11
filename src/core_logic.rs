@@ -85,16 +85,28 @@ impl Reply {
         self.check()?;
 
         // RFC 5905 naming: T1 = originate, T2 = receive, T3 = transmit, T4 = destination (reply).
-        // The timestamps have no era: the delay uses differences taken modulo the era, and the
-        // offset resolves the era from the difference of the exchange midpoints.
+        // The timestamps have no era, their differences are taken modulo the era.
         let t1 = self.reply.originate_timestamp;
         let t2 = self.reply.receive_timestamp;
         let t3 = self.reply.transmit_timestamp;
         let t4 = self.reply_timestamp;
+
+        // delay = (T4 - T1) - (T3 - T2): both differences are short (the local round trip and the
+        // server processing time), so they are exact
         let round_trip_delay = (t4 - t1)
             .checked_sub(t3 - t2)
             .ok_or(ProtocolError::TimestampOverflow)?;
-        let clock_offset = NtpDuration::clock_offset(t1, t2, t3, t4);
+
+        // offset = ((T2 - T1) + (T3 - T4)) / 2 = (T2 - T1) - delay / 2. Averaging the two
+        // differences would be wrong near the half-era boundary, where they can wrap in opposite
+        // directions and cancel. Only T2 - T1 is ambiguous (it is known modulo the era, 2^64 units),
+        // so twice the offset, 2 * (T2 - T1) - delay, is known modulo 2^65 units: fold it into the
+        // signed 65-bit range [-2^64, 2^64), which resolves the offset to [-2^31 s, 2^31 s), then
+        // halve it. Halving last keeps the extra fractional bit, ties are rounded towards zero, so
+        // the result always fits.
+        let doubled_offset = 2 * (t2 - t1).to_raw() as i128 - round_trip_delay.to_raw() as i128;
+        let doubled_offset = (doubled_offset + (1 << 64)).rem_euclid(1 << 65) - (1 << 64);
+        let clock_offset = NtpDuration::from_raw((doubled_offset / 2) as i64);
         Ok(SynchronizationResult::new(
             clock_offset,
             round_trip_delay,
@@ -592,6 +604,207 @@ mod tests {
 
         assert_eq!(result.clock_offset(), NtpDuration::from_secs(i32::MAX));
         assert_eq!(result.round_trip_delay(), NtpDuration::from_secs(4));
+    }
+
+    #[test]
+    fn clock_offset_reaches_the_most_negative_offset() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let request = Request::new_with_transmit_time(now);
+        // T2 = T3 = T1 - (2^31 - 2) s, T4 = T1 + 4 s: ((2 * -(2^31 - 2)) - 4) / 2 = -2^31 s
+        let server = NtpTimestamp::from_raw(
+            request
+                .packet
+                .transmit_timestamp
+                .to_raw()
+                .wrapping_sub(((1 << 31) - 2) << 32),
+        );
+
+        let reply_packet = Packet {
+            li: LeapIndicator::NoWarning,
+            mode: Mode::Server,
+            stratum: 1,
+            reference_identifier: ReferenceIdentifier::new_ascii([0x4c, 0x4f, 0x43, 0x4c]).unwrap(),
+            reference_timestamp: NtpTimestamp::ZERO,
+            originate_timestamp: request.packet.transmit_timestamp,
+            receive_timestamp: server,
+            transmit_timestamp: server,
+        };
+
+        let result = Reply::new_with_reply_time(
+            request,
+            reply_packet,
+            now + std::time::Duration::from_secs(4),
+            Clock::new(now, std::time::Instant::now()),
+        )
+        .process()
+        .unwrap();
+
+        assert_eq!(result.clock_offset(), NtpDuration::MIN);
+    }
+
+    #[test]
+    fn clock_offset_rounds_ties_towards_zero() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        // (T2 - T1 in units, expected offset in units) with T3 = T1 and T4 = T1, so the offset is
+        // half of T2 - T1
+        let cases = [(1, 0), (-1, 0), (3, 1), (-3, -1)];
+
+        for (receive_difference, expected) in cases {
+            let request = Request::new_with_transmit_time(now);
+            let t1 = request.packet.transmit_timestamp;
+
+            let reply_packet = Packet {
+                li: LeapIndicator::NoWarning,
+                mode: Mode::Server,
+                stratum: 1,
+                reference_identifier: ReferenceIdentifier::new_ascii([0x4c, 0x4f, 0x43, 0x4c])
+                    .unwrap(),
+                reference_timestamp: NtpTimestamp::ZERO,
+                originate_timestamp: t1,
+                receive_timestamp: NtpTimestamp::from_raw(
+                    t1.to_raw().wrapping_add_signed(receive_difference),
+                ),
+                transmit_timestamp: t1,
+            };
+
+            let result = Reply::new_with_reply_time(
+                request,
+                reply_packet,
+                now,
+                Clock::new(now, std::time::Instant::now()),
+            )
+            .process()
+            .unwrap();
+
+            assert_eq!(result.clock_offset(), NtpDuration::from_raw(expected));
+        }
+    }
+
+    #[test]
+    fn clock_offset_fits_at_limits() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        // (T2 - T1, T3 - T1 in units, expected offset) with T4 = T1:
+        // - (2^64 - 1) / 2 units is the largest offset, rounded towards zero
+        // - exactly half an era is ambiguous, it resolves to the negative side like the
+        //   timestamp difference does
+        let cases = [
+            ((1 << 63) - 1, 1 << 63, NtpDuration::MAX),
+            (1 << 63, 1 << 63, NtpDuration::MIN),
+        ];
+
+        for (receive_difference, transmit_difference, expected) in cases {
+            let request = Request::new_with_transmit_time(now);
+            let t1 = request.packet.transmit_timestamp;
+
+            let reply_packet = Packet {
+                li: LeapIndicator::NoWarning,
+                mode: Mode::Server,
+                stratum: 1,
+                reference_identifier: ReferenceIdentifier::new_ascii([0x4c, 0x4f, 0x43, 0x4c])
+                    .unwrap(),
+                reference_timestamp: NtpTimestamp::ZERO,
+                originate_timestamp: t1,
+                receive_timestamp: NtpTimestamp::from_raw(
+                    t1.to_raw().wrapping_add(receive_difference),
+                ),
+                transmit_timestamp: NtpTimestamp::from_raw(
+                    t1.to_raw().wrapping_add(transmit_difference),
+                ),
+            };
+
+            let result = Reply::new_with_reply_time(
+                request,
+                reply_packet,
+                now,
+                Clock::new(now, std::time::Instant::now()),
+            )
+            .process()
+            .unwrap();
+
+            assert_eq!(result.clock_offset(), expected);
+        }
+    }
+
+    #[test]
+    fn clock_offset_recovers_any_offset_anywhere_in_the_era() {
+        let offsets = [
+            NtpDuration::MIN,
+            NtpDuration::from_raw(i64::MIN + 1),
+            NtpDuration::from_secs(-3600),
+            NtpDuration::from_raw(-1),
+            NtpDuration::ZERO,
+            NtpDuration::from_raw(1),
+            NtpDuration::from_secs(3600),
+            NtpDuration::from_raw(i64::MAX - 1),
+            NtpDuration::MAX,
+        ];
+        // Client transmit times in seconds since the Unix epoch plus half a second, at different
+        // points of the era: 1900 (start of era 0), 1968 (middle of the era), 2004, the last second
+        // of era 0 and 2036 (start of era 1). The half second keeps the server timestamps off
+        // zero, which would be rejected as an unset transmit timestamp.
+        let client_transmits: [i64; 5] = [
+            -2_208_988_800,
+            -61_505_152,
+            1_096_254_668,
+            2_085_978_495,
+            2_085_978_496,
+        ];
+        let processing_secs = [0, 4];
+        let network_secs = [0, 1];
+
+        for offset in offsets {
+            for transmit_secs in client_transmits {
+                for processing in processing_secs {
+                    for network in network_secs {
+                        let now = if transmit_secs >= 0 {
+                            SystemTime::UNIX_EPOCH
+                                + std::time::Duration::from_secs(transmit_secs as u64)
+                        } else {
+                            SystemTime::UNIX_EPOCH
+                                - std::time::Duration::from_secs(transmit_secs.unsigned_abs())
+                        } + std::time::Duration::from_millis(500);
+                        let request = Request::new_with_transmit_time(now);
+                        let t1 = request.packet.transmit_timestamp.to_raw();
+                        // Symmetric network delay: the server receives at T1 + network + offset,
+                        // replies after the processing time, and the client receives the reply
+                        // after the same network delay
+                        let t2 = t1
+                            .wrapping_add(network << 32)
+                            .wrapping_add(offset.to_raw() as u64);
+                        let t3 = t2.wrapping_add(processing << 32);
+
+                        let reply_packet = Packet {
+                            li: LeapIndicator::NoWarning,
+                            mode: Mode::Server,
+                            stratum: 1,
+                            reference_identifier: ReferenceIdentifier::new_ascii([
+                                0x4c, 0x4f, 0x43, 0x4c,
+                            ])
+                            .unwrap(),
+                            reference_timestamp: NtpTimestamp::ZERO,
+                            originate_timestamp: request.packet.transmit_timestamp,
+                            receive_timestamp: NtpTimestamp::from_raw(t2),
+                            transmit_timestamp: NtpTimestamp::from_raw(t3),
+                        };
+
+                        let result = Reply::new_with_reply_time(
+                            request,
+                            reply_packet,
+                            now + std::time::Duration::from_secs(2 * network + processing),
+                            Clock::new(now, std::time::Instant::now()),
+                        )
+                        .process()
+                        .unwrap();
+
+                        assert_eq!(result.clock_offset(), offset);
+                        assert_eq!(
+                            result.round_trip_delay(),
+                            NtpDuration::from_secs(2 * network as i32)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
