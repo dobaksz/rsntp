@@ -10,8 +10,14 @@ const MAX_SAMPLING_ATTEMPTS: usize = 3;
 
 /// A clock which tells the current date and time (UTC)
 ///
-/// It is read once at the start of each synchronization, the time elapsed after that is measured
-/// with the [`SteadyClock`]. The default is [`StdWallClock`], which reads [`SystemTime`].
+/// It is read at the start of each synchronization, the time elapsed after that is measured with
+/// the [`SteadyClock`]. The default is [`StdWallClock`], which reads [`SystemTime`].
+///
+/// Each read is bracketed by two steady clock reads, to pair the date with the steady clock. If
+/// they are more than 1 ms apart, e.g. because the thread was paused, the wall clock is read
+/// again, up to three times per synchronization, and the most narrowly bracketed reading is used.
+/// So a wall clock which takes longer than 1 ms to read, e.g. a real-time clock on a slow bus, is
+/// read three times in each synchronization.
 ///
 /// The accuracy of the wall clock does not affect the synchronized time: its error is part of
 /// the clock offset reported by the server, so [`SynchronizationResult::datetime()`] compensates

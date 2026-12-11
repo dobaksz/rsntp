@@ -6,7 +6,7 @@
 - The `time` feature requires `time` 0.3.55 or later: earlier versions narrow the seconds to `i64` before their range check, so converting an out-of-range `NtpDate` to `OffsetDateTime` could wrap around to a valid date instead of failing
 - Replies whose timestamps would overflow the round trip delay are rejected with the new `ProtocolError::TimestampOverflow`
 - **Breaking:** removed `chrono` support, as the crate is unmaintained: the `chrono` feature (previously enabled by default), `SntpDateTime::into_chrono_datetime()`, `SntpDuration::into_chrono_duration()` and the `chrono` `TryInto` implementations are gone. Use `into_system_time()` or the optional `time` feature instead
-- System time is read only once per synchronization, elapsed time is measured with the steady clock, so system clock changes no longer affect the result
+- System time is read only at the start of each synchronization (usually once, up to three times if a read takes longer than 1 ms), elapsed time is measured with the steady clock, so system clock changes no longer affect the result
 - Custom clocks, e.g. for embedded systems: the wall clock (`WallClock` trait, default `StdWallClock` reading `SystemTime`) and the steady clock (`SteadyClock` trait, default `StdSteadyClock` reading `Instant`) can be set with `Config::wall_clock()` / `Config::steady_clock()`. Steady clock readings can be of any type whose difference is a `Duration`. `NtpDate::from_unix_timestamp()` is added
 - **Breaking:** `Config`, `SntpClient`, `AsyncSntpClient` and `SynchronizationResult` have type parameters for the clocks. They default to the std clocks, so code which does not name them keeps compiling
 

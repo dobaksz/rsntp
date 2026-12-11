@@ -128,8 +128,9 @@ round trip delay, but `datetime()` is already behind by the duration of the susp
 
 ## Custom clocks
 
-By default, `rsntp` reads the system clock (`std::time::SystemTime`) once at the start of each
-synchronization, and measures the elapsed time with the steady clock (`std::time::Instant`).
+By default, `rsntp` reads the system clock (`std::time::SystemTime`) at the start of each
+synchronization (usually once, up to three times if a read takes longer than 1 ms), and measures
+the elapsed time with the steady clock (`std::time::Instant`).
 Where those are not available or not usable, e.g. on embedded systems, you can provide your own
 clocks by implementing the `WallClock` and `SteadyClock` traits.
 
@@ -335,8 +336,9 @@ impl<W, S> Config<W, S> {
 
     /// Sets the wall clock
     ///
-    /// The wall clock is read once at the start of each synchronization. The default is
-    /// [`StdWallClock`], which reads the system clock. See [`WallClock`] for details.
+    /// The wall clock is read at the start of each synchronization: usually once, up to three
+    /// times if a read takes longer than 1 ms. The default is [`StdWallClock`], which reads the
+    /// system clock. See [`WallClock`] for details.
     ///
     /// # Example
     ///
