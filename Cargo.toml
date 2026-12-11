@@ -19,5 +19,8 @@ async = ["tokio"]
 time = { version = "^0.3.7", optional = true }
 tokio = { version = "^1.0", features = ["net", "time"], optional = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [package.metadata.docs.rs]
 all-features = true

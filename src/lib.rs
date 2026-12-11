@@ -194,6 +194,10 @@ let unix_timestamp_utc = result.datetime().unix_timestamp().unwrap();
 The custom clocks are not used for the timeout, that is still measured by the operating system
 (or by `tokio` in the asynchronous API).
 
+For a complete example see `examples/posix_clocks.rs`, which builds the clocks on the POSIX
+`clock_gettime()`. On Linux its steady clock is `CLOCK_BOOTTIME`, which also counts while the
+system is suspended.
+
 ## IPv6 support
 
 `rsntp` supports IPv6, but for compatibility reasons, it binds its UDP socket to an
