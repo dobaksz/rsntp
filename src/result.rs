@@ -73,9 +73,14 @@ impl SynchronizationResult {
 
     /// Returns with the round trip delay
     ///
-    /// The time is needed for SNTP packets to travel back and forth between the host and the server.
-    /// It is a signed value but negative values should not be possible in client mode
-    /// (which is currently always used by the library).
+    /// The time is needed for SNTP packets to travel back and forth between the host and the server:
+    /// the time elapsed locally between sending the request and receiving the reply, minus the
+    /// processing time reported by the server.
+    ///
+    /// It is a signed value and it can be negative, when the server reports a processing time longer
+    /// than the local round trip. That can happen with very short round trips, e.g. when the server
+    /// adds noise below its precision to its timestamps or its clock is stepped while processing the
+    /// request. Keep the sign when displaying or converting it.
     ///
     /// # Example
     ///
@@ -84,8 +89,10 @@ impl SynchronizationResult {
     ///
     /// let client = SntpClient::new();
     /// let result = client.synchronize("pool.ntp.org").unwrap();
+    /// let round_trip_delay = result.round_trip_delay();
+    /// let sign = if round_trip_delay.signum() < 0 { "-" } else { "" };
     ///
-    /// println!("RTT: {:?}", result.round_trip_delay().abs_as_std_duration());
+    /// println!("RTT: {sign}{:?}", round_trip_delay.abs_as_std_duration());
     /// ```
     pub fn round_trip_delay(&self) -> NtpDuration {
         self.round_trip_delay

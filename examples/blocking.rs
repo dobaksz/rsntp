@@ -8,9 +8,16 @@ fn main() {
         "Clock offset: {sign}{:?}",
         clock_offset.abs_as_std_duration()
     );
+    // The delay can be negative, e.g. when the server's timestamps are imprecise
+    let round_trip_delay = time_info.round_trip_delay();
+    let sign = if round_trip_delay.signum() < 0 {
+        "-"
+    } else {
+        ""
+    };
     println!(
-        "Round trip delay: {:?}",
-        time_info.round_trip_delay().abs_as_std_duration()
+        "Round trip delay: {sign}{:?}",
+        round_trip_delay.abs_as_std_duration()
     );
     println!(
         "Server UTC UNIX timestamp: {}",

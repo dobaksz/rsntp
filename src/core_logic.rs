@@ -470,6 +470,38 @@ mod tests {
     }
 
     #[test]
+    fn negative_round_trip_delay_is_accepted() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let request = Request::new_with_transmit_time(now);
+        let transmit_date = NtpDate::from_system_time(now);
+
+        // The server reports 3 s of processing time within a local round trip of 2 s
+        let reply_packet = Packet {
+            li: LeapIndicator::NoWarning,
+            mode: Mode::Server,
+            stratum: 1,
+            reference_identifier: ReferenceIdentifier::new_ascii([0x4c, 0x4f, 0x43, 0x4c]).unwrap(),
+            reference_timestamp: NtpTimestamp::ZERO,
+            originate_timestamp: request.packet.transmit_timestamp,
+            receive_timestamp: (transmit_date + NtpDuration::from_secs(1)).timestamp(),
+            transmit_timestamp: (transmit_date + NtpDuration::from_secs(4)).timestamp(),
+        };
+
+        let result = Reply::new_with_reply_time(
+            request,
+            reply_packet,
+            now + std::time::Duration::from_secs(2),
+            Clock::new(now, std::time::Instant::now()),
+        )
+        .process()
+        .unwrap();
+
+        // delay = (2 - 0) - (4 - 1), offset = ((1 - 0) + (4 - 2)) / 2
+        assert_eq!(result.round_trip_delay(), NtpDuration::from_secs(-1));
+        assert_eq!(result.clock_offset(), NtpDuration::from_raw(3 << 31));
+    }
+
+    #[test]
     fn synchronization_works_across_era_rollover() {
         // 2036-02-07 06:28:16 UTC, the start of NTP era 1
         let era_1_start = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_085_978_496);
