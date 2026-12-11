@@ -112,8 +112,47 @@ impl NtpDate {
             Err(err) => -(err.duration().as_nanos() as i128),
         };
 
+        NtpDate::UNIX_EPOCH.add_nanos(unix_nanos)
+    }
+
+    /// Creates a date from a duration since the Unix epoch, i.e. from a Unix timestamp
+    ///
+    /// This is the inverse of [`NtpDate::unix_timestamp`]. Sub-nanosecond precision is not
+    /// available, the result is rounded down to the closest representable date.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use rsntp::NtpDate;
+    /// use std::time::Duration;
+    ///
+    /// let date = NtpDate::from_unix_timestamp(Duration::from_secs(1_700_000_000));
+    ///
+    /// assert_eq!(date.unix_timestamp().unwrap(), Duration::from_secs(1_700_000_000));
+    /// ```
+    pub fn from_unix_timestamp(unix_timestamp: Duration) -> NtpDate {
+        NtpDate::UNIX_EPOCH.add_std_duration(unix_timestamp)
+    }
+
+    /// Adds a [`Duration`], rounding down to the closest representable date
+    pub(crate) fn add_std_duration(self, duration: Duration) -> NtpDate {
+        self.add_nanos(duration.as_nanos() as i128)
+    }
+
+    /// Subtracts a [`Duration`], rounding down to the closest representable date
+    pub(crate) fn sub_std_duration(self, duration: Duration) -> NtpDate {
+        self.add_nanos(-(duration.as_nanos() as i128))
+    }
+
+    /// Adds a signed number of nanoseconds, rounding down to the closest representable date
+    ///
+    /// Any [`Duration`] fits: its nanoseconds shifted to NTP units stay below 2^127.
+    fn add_nanos(self, nanos: i128) -> NtpDate {
         // Nanoseconds to NTP time units, rounding towards negative infinity
-        NtpDate(NtpDate::UNIX_EPOCH.0 + (unix_nanos << 32).div_euclid(NANOS_PER_SEC))
+        self.0
+            .checked_add((nanos << 32).div_euclid(NANOS_PER_SEC))
+            .map(NtpDate)
+            .expect("overflow when adding a duration to an NTP date")
     }
 
     /// Returns with the signed number of nanoseconds since the Unix epoch, rounded to the nearest
@@ -527,6 +566,53 @@ mod tests {
         assert_eq!(
             date.unix_timestamp().unwrap(),
             Duration::new(1_000_000, 500)
+        );
+    }
+
+    #[test]
+    fn date_from_unix_timestamp_works() {
+        let timestamps = [
+            Duration::ZERO,
+            Duration::new(1_000_000, 500),
+            Duration::new(4_000_000_000, 999_999_999),
+        ];
+
+        for timestamp in timestamps {
+            let date = NtpDate::from_unix_timestamp(timestamp);
+
+            assert_eq!(date.unix_timestamp().unwrap(), timestamp);
+            assert_eq!(
+                date,
+                NtpDate::from_system_time(SystemTime::UNIX_EPOCH + timestamp)
+            );
+        }
+    }
+
+    #[test]
+    fn date_std_duration_arithmetic_rounds_down() {
+        let date = NtpDate::UNIX_EPOCH + NtpDuration::from_secs(1_000_000);
+
+        assert_eq!(
+            date.add_std_duration(Duration::from_millis(1500)),
+            date + NtpDuration::from_raw(3 << 31)
+        );
+        assert_eq!(
+            date.sub_std_duration(Duration::from_millis(1500)),
+            date - NtpDuration::from_raw(3 << 31)
+        );
+        // 1 ns is about 4.29 units: rounded down to 4 when added, to 5 when subtracted
+        assert_eq!(
+            date.add_std_duration(Duration::from_nanos(1)),
+            date + NtpDuration::from_raw(4)
+        );
+        assert_eq!(
+            date.sub_std_duration(Duration::from_nanos(1)),
+            date - NtpDuration::from_raw(5)
+        );
+        // About 2^64 s, which is 2^32 eras: the largest duration still fits
+        assert_eq!(
+            NtpDate::UNIX_EPOCH.add_std_duration(Duration::MAX).era(),
+            1 << 32
         );
     }
 

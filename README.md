@@ -61,6 +61,9 @@ and the wire format timestamp is available as `NtpTimestamp`:
 * `datetime()` returns `NtpDate`, the synchronized time at the moment of the call. Call
   `datetime()` again to get a later time, instead of converting the same value again.
   `into_system_time()`, `unix_timestamp()` and `into_offset_date_time()` are still available.
+* `Config`, `SntpClient`, `AsyncSntpClient` and `SynchronizationResult` have type parameters for the
+  clocks (see [Custom clocks](#custom-clocks)). They default to the clocks of the standard
+  library, so code which does not name them keeps compiling.
 
 Support for the `chrono` crate was removed, because it is unmaintained. The `chrono` feature,
 `SntpDateTime::into_chrono_datetime()`, `SntpDuration::into_chrono_duration()` and the
@@ -113,14 +116,81 @@ rsntp = { version = "4.1.2", default-features = false }
 
 `SynchronizationResult::datetime()` calculates the current time by adding the time elapsed since
 synchronization to the synchronized time. The elapsed time is measured with the steady clock
-(`std::time::Instant`), so changes to the system clock do not affect it. However, on some
-platforms (e.g. Linux and macOS) the steady clock does not advance while the system is suspended.
+(by default `std::time::Instant`), so changes to the system clock do not affect it. However, on
+some platforms (e.g. Linux and macOS) `std::time::Instant` does not advance while the system is
+suspended.
 If the system was suspended after synchronization, `datetime()` falls behind by the duration of
 the suspension, so synchronize again after the system resumes.
 
 The same applies if the system is suspended during synchronization: if the server reply arrives
 before the suspension but is only read after resuming, the synchronization succeeds with a small
 round trip delay, but `datetime()` is already behind by the duration of the suspension.
+
+## Custom clocks
+
+By default, `rsntp` reads the system clock (`std::time::SystemTime`) once at the start of each
+synchronization, and measures the elapsed time with the steady clock (`std::time::Instant`).
+Where those are not available or not usable, e.g. on embedded systems, you can provide your own
+clocks by implementing the `WallClock` and `SteadyClock` traits.
+
+The wall clock returns the current date as `NtpDate`. Its error is compensated by the clock
+offset, so it only needs to be within about 68 years of the actual time: a system without a
+real-time clock can return a fixed date.
+
+The readings of the steady clock can be of any type, as long as subtracting two of them yields
+the elapsed time as `std::time::Duration`. Rust does not allow implementing `Sub` for a raw
+`u64`, so wrap the counter value into a newtype:
+
+```rust
+use rsntp::{Config, NtpDate, SntpClient, SteadyClock, WallClock};
+use std::ops::Sub;
+use std::time::Duration;
+
+// read_counter_nanos() and read_rtc_unix_secs() stand for the hardware access of the board
+
+/// A free-running nanosecond counter
+#[derive(Clone)]
+struct NanosecondCounter;
+
+#[derive(Clone, Copy)]
+struct Nanos(u64);
+
+impl Sub for Nanos {
+  type Output = Duration;
+
+  fn sub(self, earlier: Nanos) -> Duration {
+    Duration::from_nanos(self.0.saturating_sub(earlier.0))
+  }
+}
+
+impl SteadyClock for NanosecondCounter {
+  type Timestamp = Nanos;
+
+  fn now(&self) -> Nanos {
+    Nanos(read_counter_nanos())
+  }
+}
+
+/// A real-time clock, which counts seconds since the Unix epoch
+struct RealTimeClock;
+
+impl WallClock for RealTimeClock {
+  fn now(&self) -> NtpDate {
+    NtpDate::from_unix_timestamp(Duration::from_secs(read_rtc_unix_secs()))
+  }
+}
+
+let config = Config::default()
+  .wall_clock(RealTimeClock)
+  .steady_clock(NanosecondCounter);
+let client = SntpClient::with_config(config);
+let result = client.synchronize("pool.ntp.org").unwrap();
+
+let unix_timestamp_utc = result.datetime().unix_timestamp().unwrap();
+```
+
+The custom clocks are not used for the timeout, that is still measured by the operating system
+(or by `tokio` in the asynchronous API).
 
 ## IPv6 support
 

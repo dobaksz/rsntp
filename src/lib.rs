@@ -61,6 +61,9 @@ and the wire format timestamp is available as `NtpTimestamp`:
 * `datetime()` returns `NtpDate`, the synchronized time at the moment of the call. Call
   `datetime()` again to get a later time, instead of converting the same value again.
   `into_system_time()`, `unix_timestamp()` and `into_offset_date_time()` are still available.
+* `Config`, `SntpClient`, `AsyncSntpClient` and `SynchronizationResult` have type parameters for the
+  clocks (see [Custom clocks](#custom-clocks)). They default to the clocks of the standard
+  library, so code which does not name them keeps compiling.
 
 Support for the `chrono` crate was removed, because it is unmaintained. The `chrono` feature,
 `SntpDateTime::into_chrono_datetime()`, `SntpDuration::into_chrono_duration()` and the
@@ -113,14 +116,83 @@ rsntp = { version = "4.1.2", default-features = false }
 
 `SynchronizationResult::datetime()` calculates the current time by adding the time elapsed since
 synchronization to the synchronized time. The elapsed time is measured with the steady clock
-(`std::time::Instant`), so changes to the system clock do not affect it. However, on some
-platforms (e.g. Linux and macOS) the steady clock does not advance while the system is suspended.
+(by default `std::time::Instant`), so changes to the system clock do not affect it. However, on
+some platforms (e.g. Linux and macOS) `std::time::Instant` does not advance while the system is
+suspended.
 If the system was suspended after synchronization, `datetime()` falls behind by the duration of
 the suspension, so synchronize again after the system resumes.
 
 The same applies if the system is suspended during synchronization: if the server reply arrives
 before the suspension but is only read after resuming, the synchronization succeeds with a small
 round trip delay, but `datetime()` is already behind by the duration of the suspension.
+
+## Custom clocks
+
+By default, `rsntp` reads the system clock (`std::time::SystemTime`) once at the start of each
+synchronization, and measures the elapsed time with the steady clock (`std::time::Instant`).
+Where those are not available or not usable, e.g. on embedded systems, you can provide your own
+clocks by implementing the `WallClock` and `SteadyClock` traits.
+
+The wall clock returns the current date as `NtpDate`. Its error is compensated by the clock
+offset, so it only needs to be within about 68 years of the actual time: a system without a
+real-time clock can return a fixed date.
+
+The readings of the steady clock can be of any type, as long as subtracting two of them yields
+the elapsed time as `std::time::Duration`. Rust does not allow implementing `Sub` for a raw
+`u64`, so wrap the counter value into a newtype:
+
+```no_run
+use rsntp::{Config, NtpDate, SntpClient, SteadyClock, WallClock};
+use std::ops::Sub;
+use std::time::Duration;
+
+# fn read_rtc_unix_secs() -> u64 { 1_700_000_000 }
+# fn read_counter_nanos() -> u64 { 0 }
+// read_counter_nanos() and read_rtc_unix_secs() stand for the hardware access of the board
+
+/// A free-running nanosecond counter
+#[derive(Clone)]
+struct NanosecondCounter;
+
+#[derive(Clone, Copy)]
+struct Nanos(u64);
+
+impl Sub for Nanos {
+  type Output = Duration;
+
+  fn sub(self, earlier: Nanos) -> Duration {
+    Duration::from_nanos(self.0.saturating_sub(earlier.0))
+  }
+}
+
+impl SteadyClock for NanosecondCounter {
+  type Timestamp = Nanos;
+
+  fn now(&self) -> Nanos {
+    Nanos(read_counter_nanos())
+  }
+}
+
+/// A real-time clock, which counts seconds since the Unix epoch
+struct RealTimeClock;
+
+impl WallClock for RealTimeClock {
+  fn now(&self) -> NtpDate {
+    NtpDate::from_unix_timestamp(Duration::from_secs(read_rtc_unix_secs()))
+  }
+}
+
+let config = Config::default()
+  .wall_clock(RealTimeClock)
+  .steady_clock(NanosecondCounter);
+let client = SntpClient::with_config(config);
+let result = client.synchronize("pool.ntp.org").unwrap();
+
+let unix_timestamp_utc = result.datetime().unix_timestamp().unwrap();
+```
+
+The custom clocks are not used for the timeout, that is still measured by the operating system
+(or by `tokio` in the asynchronous API).
 
 ## IPv6 support
 
@@ -151,6 +223,7 @@ mod packet;
 mod result;
 mod to_server_addrs;
 
+pub use clock::{StdSteadyClock, StdWallClock, SteadyClock, WallClock};
 pub use error::{ConversionError, KissCode, ProtocolError, SynchronizationError};
 pub use ntp_time::{NtpDate, NtpDuration, NtpTimestamp};
 pub use packet::{LeapIndicator, ReferenceIdentifier};
@@ -184,14 +257,20 @@ const SNTP_PORT: u16 = 123;
 /// let config = Config::default().bind_address("192.168.0.1:0".parse().unwrap()).timeout(Duration::from_secs(10));
 /// let client = SntpClient::with_config(config);
 /// ```
+///
+/// The type parameters are the clocks used for synchronization, by default the clocks of the
+/// standard library. They can be replaced with [`wall_clock()`](Self::wall_clock) and
+/// [`steady_clock()`](Self::steady_clock).
 #[derive(Clone, Debug, Hash)]
-pub struct Config {
+pub struct Config<W = StdWallClock, S = StdSteadyClock> {
     bind_address: SocketAddr,
     timeout: Duration,
     connect_ip: bool,
+    wall_clock: W,
+    steady_clock: S,
 }
 
-impl Config {
+impl<W, S> Config<W, S> {
     /// Set UDP bind address
     ///
     /// Sets the local address which is used to send/receive UDP packets. By default, it is
@@ -207,7 +286,7 @@ impl Config {
     /// let config = Config::default().bind_address("192.168.0.1:0".parse().unwrap());
     /// let client = SntpClient::with_config(config);
     /// ```
-    pub fn bind_address(self, address: SocketAddr) -> Config {
+    pub fn bind_address(self, address: SocketAddr) -> Self {
         Config {
             bind_address: address,
             ..self
@@ -228,7 +307,7 @@ impl Config {
     /// let config = Config::default().timeout(Duration::from_secs(10));
     /// let client = SntpClient::with_config(config);
     /// ```
-    pub fn timeout(self, timeout: Duration) -> Config {
+    pub fn timeout(self, timeout: Duration) -> Self {
         Config { timeout, ..self }
     }
 
@@ -249,6 +328,66 @@ impl Config {
     pub fn connect_ip(self, connect_ip: bool) -> Self {
         Config { connect_ip, ..self }
     }
+
+    /// Sets the wall clock
+    ///
+    /// The wall clock is read once at the start of each synchronization. The default is
+    /// [`StdWallClock`], which reads the system clock. See [`WallClock`] for details.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rsntp::{Config, NtpDate, SntpClient, WallClock};
+    ///
+    /// // A system without a real-time clock: the date only needs to be within 68 years
+    /// struct FixedWallClock;
+    ///
+    /// impl WallClock for FixedWallClock {
+    ///     fn now(&self) -> NtpDate {
+    ///         NtpDate::UNIX_EPOCH
+    ///     }
+    /// }
+    ///
+    /// let config = Config::default().wall_clock(FixedWallClock);
+    /// let client = SntpClient::with_config(config);
+    /// let result = client.synchronize("pool.ntp.org").unwrap();
+    /// ```
+    pub fn wall_clock<W2: WallClock>(self, wall_clock: W2) -> Config<W2, S> {
+        Config {
+            bind_address: self.bind_address,
+            timeout: self.timeout,
+            connect_ip: self.connect_ip,
+            wall_clock,
+            steady_clock: self.steady_clock,
+        }
+    }
+
+    /// Sets the steady clock
+    ///
+    /// The steady clock measures the time elapsed during and after the synchronization. The
+    /// default is [`StdSteadyClock`], which reads [`std::time::Instant`]. See [`SteadyClock`] for
+    /// details.
+    ///
+    /// It does not affect the timeout, that is measured by the operating system (or by `tokio`
+    /// in the asynchronous API).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rsntp::{Config, SntpClient, StdSteadyClock};
+    ///
+    /// let config = Config::default().steady_clock(StdSteadyClock);
+    /// let client = SntpClient::with_config(config);
+    /// ```
+    pub fn steady_clock<S2: SteadyClock>(self, steady_clock: S2) -> Config<W, S2> {
+        Config {
+            bind_address: self.bind_address,
+            timeout: self.timeout,
+            connect_ip: self.connect_ip,
+            wall_clock: self.wall_clock,
+            steady_clock,
+        }
+    }
 }
 
 impl Default for Config {
@@ -266,6 +405,8 @@ impl Default for Config {
             bind_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0),
             timeout: Duration::from_secs(3),
             connect_ip: true,
+            wall_clock: StdWallClock,
+            steady_clock: StdSteadyClock,
         }
     }
 }
@@ -273,9 +414,13 @@ impl Default for Config {
 /// Blocking client instance
 ///
 /// This is the main entry point of the blocking API.
+///
+/// The type parameters are the clocks used for synchronization, by default the clocks of the
+/// standard library. They are set in the [`Config`], see [`Config::wall_clock()`] and
+/// [`Config::steady_clock()`].
 #[derive(Clone, Debug, Hash)]
-pub struct SntpClient {
-    config: Config,
+pub struct SntpClient<W = StdWallClock, S = StdSteadyClock> {
+    config: Config<W, S>,
 }
 
 impl SntpClient {
@@ -289,11 +434,11 @@ impl SntpClient {
     /// let client = SntpClient::new();
     /// ```
     pub fn new() -> SntpClient {
-        SntpClient {
-            config: Config::default(),
-        }
+        SntpClient::with_config(Config::default())
     }
+}
 
+impl<W: WallClock, S: SteadyClock> SntpClient<W, S> {
     /// Creates a new instance with the specified configuration
     /// # Example
     ///
@@ -302,7 +447,7 @@ impl SntpClient {
     ///
     /// let client = SntpClient::with_config(Config::default());
     /// ```
-    pub fn with_config(config: Config) -> SntpClient {
+    pub fn with_config(config: Config<W, S>) -> SntpClient<W, S> {
         SntpClient { config }
     }
 
@@ -325,7 +470,7 @@ impl SntpClient {
     pub fn synchronize<A: ToServerAddrs>(
         &self,
         server_address: A,
-    ) -> Result<SynchronizationResult, SynchronizationError> {
+    ) -> Result<SynchronizationResult<S>, SynchronizationError> {
         let socket = std::net::UdpSocket::bind(self.config.bind_address)?;
         let remote_address = server_address.to_server_addrs(SNTP_PORT);
 
@@ -334,7 +479,7 @@ impl SntpClient {
             socket.connect(&remote_address)?;
         }
 
-        let clock = Clock::start();
+        let clock = Clock::start(&self.config.wall_clock, &self.config.steady_clock);
         let request = Request::new_with_transmit_time(clock.now());
         let mut receive_buffer = [0; Packet::ENCODED_LEN];
 
@@ -403,7 +548,7 @@ impl SntpClient {
     /// let client = SntpClient::new();
     /// let config = Config::default().bind_address("192.168.0.1:0".parse().unwrap());
     /// ```
-    pub fn set_config(&mut self, config: Config) {
+    pub fn set_config(&mut self, config: Config<W, S>) {
         self.config = config
     }
 }
@@ -419,9 +564,13 @@ impl Default for SntpClient {
 /// Only available when async feature is enabled (which is the default)
 ///
 /// This is the main entry point of the asynchronous API.
+///
+/// The type parameters are the clocks used for synchronization, by default the clocks of the
+/// standard library. They are set in the [`Config`], see [`Config::wall_clock()`] and
+/// [`Config::steady_clock()`].
 #[cfg(feature = "async")]
-pub struct AsyncSntpClient {
-    config: Config,
+pub struct AsyncSntpClient<W = StdWallClock, S = StdSteadyClock> {
+    config: Config<W, S>,
 }
 
 #[cfg(feature = "async")]
@@ -438,11 +587,12 @@ impl AsyncSntpClient {
     /// let client = AsyncSntpClient::new();
     /// ```
     pub fn new() -> AsyncSntpClient {
-        AsyncSntpClient {
-            config: Config::default(),
-        }
+        AsyncSntpClient::with_config(Config::default())
     }
+}
 
+#[cfg(feature = "async")]
+impl<W: WallClock, S: SteadyClock> AsyncSntpClient<W, S> {
     /// Creates a new instance with the specified configuration
     ///
     /// Only available when async feature is enabled (which is the default)
@@ -454,7 +604,7 @@ impl AsyncSntpClient {
     ///
     /// let client = AsyncSntpClient::with_config(Config::default());
     /// ```
-    pub fn with_config(config: Config) -> AsyncSntpClient {
+    pub fn with_config(config: Config<W, S>) -> AsyncSntpClient<W, S> {
         AsyncSntpClient { config }
     }
 
@@ -480,7 +630,7 @@ impl AsyncSntpClient {
     pub async fn synchronize<A: ToServerAddrs>(
         &self,
         server_address: A,
-    ) -> Result<SynchronizationResult, SynchronizationError> {
+    ) -> Result<SynchronizationResult<S>, SynchronizationError> {
         let mut receive_buffer = [0; Packet::ENCODED_LEN];
         let remote_address = server_address.to_server_addrs(SNTP_PORT);
 
@@ -489,7 +639,7 @@ impl AsyncSntpClient {
             socket.connect(&remote_address).await?;
         }
 
-        let clock = Clock::start();
+        let clock = Clock::start(&self.config.wall_clock, &self.config.steady_clock);
         let request = Request::new_with_transmit_time(clock.now());
 
         if self.config.connect_ip {
@@ -565,7 +715,7 @@ impl AsyncSntpClient {
     /// let client = AsyncSntpClient::new();
     /// let config = Config::default().bind_address("192.168.0.1:0".parse().unwrap());
     /// ```
-    pub fn set_config(&mut self, config: Config) {
+    pub fn set_config(&mut self, config: Config<W, S>) {
         self.config = config
     }
 }

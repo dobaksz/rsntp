@@ -1,16 +1,15 @@
-use crate::clock::Clock;
+use crate::clock::{Clock, SteadyClock};
 use crate::error::{KissCode, ProtocolError, SynchronizationError};
 use crate::ntp_time::{NtpDate, NtpDuration, NtpTimestamp};
 use crate::packet::{LeapIndicator, Mode, Packet, ReferenceIdentifier};
 use crate::result::SynchronizationResult;
-use std::time::SystemTime;
 
 pub struct Request {
     packet: Packet,
 }
 
 impl Request {
-    pub fn new_with_transmit_time(transmit_time: SystemTime) -> Request {
+    pub fn new_with_transmit_time(transmit_time: NtpDate) -> Request {
         Request {
             packet: Packet {
                 li: LeapIndicator::NoWarning,
@@ -20,7 +19,7 @@ impl Request {
                 reference_timestamp: NtpTimestamp::ZERO,
                 originate_timestamp: NtpTimestamp::ZERO,
                 receive_timestamp: NtpTimestamp::ZERO,
-                transmit_timestamp: NtpDate::from_system_time(transmit_time).timestamp(),
+                transmit_timestamp: transmit_time.timestamp(),
             },
         }
     }
@@ -34,24 +33,24 @@ impl Request {
     }
 }
 
-pub struct Reply {
+pub struct Reply<S: SteadyClock> {
     request: Packet,
     reply: Packet,
     reply_timestamp: NtpTimestamp,
-    clock: Clock,
+    clock: Clock<S>,
 }
 
-impl Reply {
+impl<S: SteadyClock> Reply<S> {
     pub fn new_with_reply_time(
         request: Request,
         reply: Packet,
-        reply_time: SystemTime,
-        clock: Clock,
-    ) -> Reply {
+        reply_time: NtpDate,
+        clock: Clock<S>,
+    ) -> Reply<S> {
         Reply {
             request: request.into_packet(),
             reply,
-            reply_timestamp: NtpDate::from_system_time(reply_time).timestamp(),
+            reply_timestamp: reply_time.timestamp(),
             clock,
         }
     }
@@ -81,7 +80,7 @@ impl Reply {
         Ok(())
     }
 
-    pub fn process(self) -> Result<SynchronizationResult, SynchronizationError> {
+    pub fn process(self) -> Result<SynchronizationResult<S>, SynchronizationError> {
         self.check()?;
 
         // RFC 5905 naming: T1 = originate, T2 = receive, T3 = transmit, T4 = destination (reply).
@@ -121,6 +120,8 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::StdSteadyClock;
+    use std::time::SystemTime;
 
     macro_rules! assert_between {
         ($var: expr, $lower: expr, $upper: expr) => {
@@ -136,7 +137,7 @@ mod tests {
     #[test]
     fn basic_synchronization_works() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
 
         let reply_packet = Packet {
             li: LeapIndicator::NoWarning,
@@ -161,8 +162,12 @@ mod tests {
         let reply = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now + std::time::Duration::from_millis(200),
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now + std::time::Duration::from_millis(200)),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         );
 
         let result = reply.process().unwrap();
@@ -188,7 +193,9 @@ mod tests {
     #[test]
     fn sync_fails_if_reply_originate_ts_does_not_match_request_transmit_ts() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now - std::time::Duration::from_secs(1));
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(
+            now - std::time::Duration::from_secs(1),
+        ));
 
         let reply_packet = Packet {
             li: LeapIndicator::NoWarning,
@@ -213,8 +220,12 @@ mod tests {
         let reply = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now,
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         );
 
         let result = reply.process();
@@ -225,7 +236,7 @@ mod tests {
     #[test]
     fn sync_fails_if_reply_contains_zero_transmit_timestamp() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
 
         let reply_packet = Packet {
             li: LeapIndicator::NoWarning,
@@ -247,8 +258,12 @@ mod tests {
         let reply = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now,
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         );
 
         let result = reply.process();
@@ -259,7 +274,7 @@ mod tests {
     #[test]
     fn sync_fails_if_decoded_reply_contains_zero_transmit_timestamp() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
         let request_bytes = request.as_bytes();
 
         // Server reply (LI 0, version 4, mode 4, stratum 1, "LOCL") with an all-zero transmit field
@@ -277,8 +292,12 @@ mod tests {
         let err = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now,
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap_err();
@@ -292,7 +311,7 @@ mod tests {
     #[test]
     fn sync_fails_if_server_reports_alarm_condition() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
 
         let reply_packet = Packet {
             li: LeapIndicator::AlarmCondition,
@@ -317,8 +336,12 @@ mod tests {
         let err = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now,
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap_err();
@@ -332,7 +355,7 @@ mod tests {
     #[test]
     fn sync_fails_if_server_reports_unsynchronized_stratum() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
 
         let reply_packet = Packet {
             li: LeapIndicator::NoWarning,
@@ -357,8 +380,12 @@ mod tests {
         let err = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now,
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap_err();
@@ -372,7 +399,7 @@ mod tests {
     #[test]
     fn sync_fails_if_reply_contains_wrong_mode() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
 
         let reply_packet = Packet {
             li: LeapIndicator::NoWarning,
@@ -397,8 +424,12 @@ mod tests {
         let reply = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now,
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         );
 
         let result = reply.process();
@@ -409,7 +440,7 @@ mod tests {
     #[test]
     fn sync_fails_if_kiss_o_death_received() {
         let now = SystemTime::now();
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
 
         let reply_packet = Packet {
             li: LeapIndicator::NoWarning,
@@ -434,8 +465,12 @@ mod tests {
         let reply = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now,
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         );
 
         let err = reply.process().unwrap_err();
@@ -453,7 +488,7 @@ mod tests {
     #[test]
     fn synchronization_result_is_exact() {
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
         let transmit_date = NtpDate::from_system_time(now);
 
         let reply_packet = Packet {
@@ -470,8 +505,12 @@ mod tests {
         let result = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now + std::time::Duration::from_secs(3),
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now + std::time::Duration::from_secs(3)),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap();
@@ -484,7 +523,7 @@ mod tests {
     #[test]
     fn negative_round_trip_delay_is_accepted() {
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
         let transmit_date = NtpDate::from_system_time(now);
 
         // The server reports 3 s of processing time within a local round trip of 2 s
@@ -502,8 +541,12 @@ mod tests {
         let result = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now + std::time::Duration::from_secs(2),
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now + std::time::Duration::from_secs(2)),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap();
@@ -518,7 +561,7 @@ mod tests {
         // 2036-02-07 06:28:16 UTC, the start of NTP era 1
         let era_1_start = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_085_978_496);
         let now = era_1_start - std::time::Duration::from_millis(100);
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
 
         let reply_packet = Packet {
             li: LeapIndicator::NoWarning,
@@ -549,8 +592,12 @@ mod tests {
         let result = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now + std::time::Duration::from_millis(200),
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now + std::time::Duration::from_millis(200)),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap();
@@ -572,7 +619,7 @@ mod tests {
     #[test]
     fn clock_offset_near_half_era_is_not_cancelled() {
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
         // T2 = T3 = T1 + 2^31 + 1 s, T4 = T1 + 4 s
         let server = NtpTimestamp::from_raw(
             request
@@ -596,8 +643,12 @@ mod tests {
         let result = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now + std::time::Duration::from_secs(4),
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now + std::time::Duration::from_secs(4)),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap();
@@ -609,7 +660,7 @@ mod tests {
     #[test]
     fn clock_offset_reaches_the_most_negative_offset() {
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
         // T2 = T3 = T1 - (2^31 - 2) s, T4 = T1 + 4 s: ((2 * -(2^31 - 2)) - 4) / 2 = -2^31 s
         let server = NtpTimestamp::from_raw(
             request
@@ -633,8 +684,12 @@ mod tests {
         let result = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now + std::time::Duration::from_secs(4),
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now + std::time::Duration::from_secs(4)),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap();
@@ -650,7 +705,7 @@ mod tests {
         let cases = [(1, 0), (-1, 0), (3, 1), (-3, -1)];
 
         for (receive_difference, expected) in cases {
-            let request = Request::new_with_transmit_time(now);
+            let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
             let t1 = request.packet.transmit_timestamp;
 
             let reply_packet = Packet {
@@ -670,8 +725,12 @@ mod tests {
             let result = Reply::new_with_reply_time(
                 request,
                 reply_packet,
-                now,
-                Clock::new(now, std::time::Instant::now()),
+                NtpDate::from_system_time(now),
+                Clock::new(
+                    StdSteadyClock,
+                    NtpDate::from_system_time(now),
+                    std::time::Instant::now(),
+                ),
             )
             .process()
             .unwrap();
@@ -693,7 +752,7 @@ mod tests {
         ];
 
         for (receive_difference, transmit_difference, expected) in cases {
-            let request = Request::new_with_transmit_time(now);
+            let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
             let t1 = request.packet.transmit_timestamp;
 
             let reply_packet = Packet {
@@ -715,8 +774,12 @@ mod tests {
             let result = Reply::new_with_reply_time(
                 request,
                 reply_packet,
-                now,
-                Clock::new(now, std::time::Instant::now()),
+                NtpDate::from_system_time(now),
+                Clock::new(
+                    StdSteadyClock,
+                    NtpDate::from_system_time(now),
+                    std::time::Instant::now(),
+                ),
             )
             .process()
             .unwrap();
@@ -763,7 +826,8 @@ mod tests {
                             SystemTime::UNIX_EPOCH
                                 - std::time::Duration::from_secs(transmit_secs.unsigned_abs())
                         } + std::time::Duration::from_millis(500);
-                        let request = Request::new_with_transmit_time(now);
+                        let request =
+                            Request::new_with_transmit_time(NtpDate::from_system_time(now));
                         let t1 = request.packet.transmit_timestamp.to_raw();
                         // Symmetric network delay: the server receives at T1 + network + offset,
                         // replies after the processing time, and the client receives the reply
@@ -790,8 +854,14 @@ mod tests {
                         let result = Reply::new_with_reply_time(
                             request,
                             reply_packet,
-                            now + std::time::Duration::from_secs(2 * network + processing),
-                            Clock::new(now, std::time::Instant::now()),
+                            NtpDate::from_system_time(
+                                now + std::time::Duration::from_secs(2 * network + processing),
+                            ),
+                            Clock::new(
+                                StdSteadyClock,
+                                NtpDate::from_system_time(now),
+                                std::time::Instant::now(),
+                            ),
                         )
                         .process()
                         .unwrap();
@@ -810,7 +880,7 @@ mod tests {
     #[test]
     fn sync_fails_if_round_trip_delay_overflows() {
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let request = Request::new_with_transmit_time(now);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
         let transmit_date = NtpDate::from_system_time(now);
 
         // T4 - T1 is almost +2^31 s and T3 - T2 is almost -2^31 s, so the delay is almost 2^32 s
@@ -828,8 +898,12 @@ mod tests {
         let err = Reply::new_with_reply_time(
             request,
             reply_packet,
-            now + std::time::Duration::from_secs(i32::MAX as u64),
-            Clock::new(now, std::time::Instant::now()),
+            NtpDate::from_system_time(now + std::time::Duration::from_secs(i32::MAX as u64)),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
         )
         .process()
         .unwrap_err();
