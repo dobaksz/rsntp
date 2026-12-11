@@ -1047,4 +1047,14 @@ mod tests {
             assert_eq!(date.into_offset_date_time(), Err(ConversionError::Overflow));
         }
     }
+
+    #[cfg(feature = "time")]
+    #[test]
+    fn date_converting_to_offset_date_time_fails_when_seconds_would_wrap() {
+        // The start of NTP era 1 (2036) plus 2^64 seconds. Narrowed to i64, its Unix seconds wrap
+        // around to the 2036 date, which older versions of `time` did before the range check.
+        let date = NtpDate::from_era_and_timestamp((1 << 32) + 1, NtpTimestamp::ZERO);
+
+        assert_eq!(date.into_offset_date_time(), Err(ConversionError::Overflow));
+    }
 }

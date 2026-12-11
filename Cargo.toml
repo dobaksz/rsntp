@@ -16,7 +16,7 @@ default = ["async"]
 async = ["tokio"]
 
 [dependencies]
-time = { version = "^0.3.7", optional = true }
+time = { version = "^0.3.55", optional = true }
 tokio = { version = "^1.0", features = ["net", "time"], optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
