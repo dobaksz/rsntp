@@ -280,6 +280,9 @@ let server: SocketAddr = "192.0.2.1:123".parse().unwrap();
 let result = client.synchronize(server).unwrap();
 ```
 
+For a complete example see `examples/posix_sockets.rs`, which builds a transport on POSIX
+sockets, calling them through `libc`.
+
 The asynchronous traits work the same way, their methods can be implemented with `async fn`.
 Their futures are not required to be `Send`, so single-threaded runtimes can implement them. The
 future of `AsyncSntpClient::synchronize()` borrows the client across await points, so it is
