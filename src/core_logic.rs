@@ -3,6 +3,7 @@ use crate::error::{KissCode, ProtocolError, SynchronizationError};
 use crate::ntp_time::{NtpDate, NtpDuration, NtpTimestamp};
 use crate::packet::{LeapIndicator, Mode, Packet, ReferenceIdentifier};
 use crate::result::SynchronizationResult;
+use std::net::SocketAddr;
 
 pub struct Request {
     packet: Packet,
@@ -53,6 +54,29 @@ impl<S: SteadyClock> Reply<S> {
             reply_timestamp: reply_time.timestamp(),
             clock,
         }
+    }
+
+    /// Decodes the reply received by the transport
+    ///
+    /// `bytes_received` is the length reported by the transport. A length beyond the buffer is
+    /// treated as a datagram truncated to the buffer, so a misbehaving transport cannot cause a
+    /// panic.
+    pub fn from_received_bytes(
+        request: Request,
+        receive_buffer: &[u8],
+        bytes_received: usize,
+        server_address: SocketAddr,
+        reply_time: NtpDate,
+        clock: Clock<S>,
+    ) -> Result<Reply<S>, ProtocolError> {
+        let reply = Packet::from_bytes(
+            &receive_buffer[..bytes_received.min(receive_buffer.len())],
+            server_address,
+        )?;
+
+        Ok(Reply::new_with_reply_time(
+            request, reply, reply_time, clock,
+        ))
     }
 
     fn check(&self) -> Result<(), ProtocolError> {

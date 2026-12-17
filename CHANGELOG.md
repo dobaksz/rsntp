@@ -9,6 +9,10 @@
 - System time is read only at the start of each synchronization (usually once, up to three times if a read takes longer than 1 ms), elapsed time is measured with the steady clock, so system clock changes no longer affect the result
 - Custom clocks, e.g. for embedded systems: the wall clock (`WallClock` trait, default `StdWallClock` reading `SystemTime`) and the steady clock (`SteadyClock` trait, default `StdSteadyClock` reading `Instant`) can be set with `Config::wall_clock()` / `Config::steady_clock()`. Steady clock readings can be of any type whose difference is a `Duration`. `NtpDate::from_unix_timestamp()` is added
 - **Breaking:** `Config`, `SntpClient`, `AsyncSntpClient` and `SynchronizationResult` have type parameters for the clocks. They default to the std clocks, so code which does not name them keeps compiling
+- Custom UDP transports, e.g. for embedded network stacks or other async runtimes: the `Transport` / `TransportSocket` (blocking) and `AsyncTransport` / `AsyncTransportSocket` (asynchronous) traits, set with `transport()` or `with_config_and_transport()` of the clients. The existing implementations are the defaults: `StdUdpTransport` and `TokioUdpTransport`. `Config`'s bind address, `connect_ip` and timeout are passed to the transport as `TransportOptions`
+- **Breaking:** `SntpClient` and `AsyncSntpClient` have a third type parameter for the transport, defaulting to `StdUdpTransport` / `TokioUdpTransport`. `synchronize()` accepts any server address type the transport accepts (any `ToServerAddrs` for the default transports)
+- `AsyncSntpClient` is available without the `async` feature (which now only adds the `tokio` based default transport, the type parameter defaults, `new()` and `with_config()`), so a custom asynchronous transport does not need `tokio`
+- **Breaking:** the read timeout of the blocking client is reported as `std::io::ErrorKind::TimedOut` on all platforms (on Unix it used to be `WouldBlock`)
 
 ## 4.1.2
 - Fixed leap indicator values, LastMinuteHas59Seconds and LastMinuteHas61Seconds were swapped

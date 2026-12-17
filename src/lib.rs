@@ -8,6 +8,7 @@ library for Rust.
 
 `rsntp` provides an API to synchronize time with SNTPv4 time servers with the following features:
 * Provides both a synchronous (blocking) and an (optional) asynchronous, `tokio` based API
+* Custom clocks and UDP transports, e.g. for embedded systems or other async runtimes
 * Optional support for the `time` crate
 * IPv6 support
 
@@ -64,6 +65,10 @@ and the wire format timestamp is available as `NtpTimestamp`:
 * `Config`, `SntpClient`, `AsyncSntpClient` and `SynchronizationResult` have type parameters for the
   clocks (see [Custom clocks](#custom-clocks)). They default to the clocks of the standard
   library, so code which does not name them keeps compiling.
+* `SntpClient` and `AsyncSntpClient` have a third type parameter for the UDP transport (see
+  [Custom transport](#custom-transport)). It defaults to the `std` and `tokio` based transports.
+  The read timeout of the blocking client is reported as `std::io::ErrorKind::TimedOut` on all
+  platforms (on Unix it used to be `WouldBlock`).
 
 Support for the `chrono` crate was removed, because it is unmaintained. The `chrono` feature,
 `SntpDateTime::into_chrono_datetime()`, `SntpDuration::into_chrono_duration()` and the
@@ -105,7 +110,8 @@ println!("UTC time is: {}", utc_time);
 
 The asynchronous API is enabled by default, but you can disable it. Disabling it
 has the advantage that it removes the dependency to `tokio`, which reduces
-the amount of dependencies significantly.
+the amount of dependencies significantly. `AsyncSntpClient` is still available with a custom
+transport (see [Custom transport](#custom-transport)).
 
 ```toml
 [dependencies]
@@ -192,12 +198,97 @@ let result = client.synchronize("pool.ntp.org").unwrap();
 let unix_timestamp_utc = result.datetime().unix_timestamp().unwrap();
 ```
 
-The custom clocks are not used for the timeout, that is still measured by the operating system
-(or by `tokio` in the asynchronous API).
+The custom clocks are not used for the timeout, that is measured by the transport (see
+[Custom transport](#custom-transport)).
 
 For a complete example see `examples/posix_clocks.rs`, which builds the clocks on the POSIX
 `clock_gettime()`. On Linux its steady clock is `CLOCK_BOOTTIME`, which also counts while the
 system is suspended.
+
+## Custom transport
+
+By default, the blocking client sends and receives the packets with `std::net::UdpSocket`, the
+asynchronous client with `tokio::net::UdpSocket`. To use another network stack (e.g. on an
+embedded system) or another async runtime, implement the `Transport` and `TransportSocket`
+traits (blocking) or the `AsyncTransport` and `AsyncTransportSocket` traits (asynchronous), and
+set the transport with `transport()` or `with_config_and_transport()` of the client.
+
+For each synchronization the client opens a socket with the transport, sends one request and
+waits for one reply. `open()` receives the server address passed to `synchronize()`, its type is
+the type parameter of the transport trait: the default transports accept any `ToServerAddrs`, a
+transport without name lookup can accept e.g. only `SocketAddr`. It also receives the
+`TransportOptions` of the `Config` (bind address, whether to connect, timeout). A transport may
+ignore the options it cannot apply, but `recv()` must give up after the timeout. Errors are
+reported as `std::io::Error`, errors of other network stacks can be wrapped with
+`std::io::Error::other()`.
+
+```no_run
+use rsntp::{SntpClient, Transport, TransportOptions, TransportSocket};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+# fn udp_open(local_port: u16) -> io::Result<u32> { Ok(0) }
+# fn udp_send(handle: u32, to: SocketAddr, data: &[u8]) -> io::Result<()> { Ok(()) }
+# fn udp_receive(handle: u32, buffer: &mut [u8], timeout: Duration)
+#   -> io::Result<(usize, SocketAddr)> { Ok((0, to_addr())) }
+# fn to_addr() -> SocketAddr { "127.0.0.1:123".parse().unwrap() }
+# fn udp_close(handle: u32) {}
+// udp_open(), udp_send(), udp_receive() and udp_close() stand for the network stack of the board
+
+/// A transport over the network stack of the board, which has no name lookup
+struct BoardTransport;
+
+struct BoardSocket {
+  handle: u32,
+  server: SocketAddr,
+  timeout: Duration,
+}
+
+impl Transport<SocketAddr> for BoardTransport {
+  type Socket = BoardSocket;
+
+  fn open(&self, server: SocketAddr, options: &TransportOptions) -> io::Result<BoardSocket> {
+    Ok(BoardSocket {
+      handle: udp_open(options.bind_address.port())?,
+      server,
+      timeout: options.timeout,
+    })
+  }
+}
+
+impl TransportSocket for BoardSocket {
+  fn send(&mut self, data: &[u8]) -> io::Result<()> {
+    udp_send(self.handle, self.server, data)
+  }
+
+  // Returns the length of the reply and the address of its sender
+  fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    udp_receive(self.handle, buffer, self.timeout)
+  }
+}
+
+// The client drops the socket at the end of each synchronization
+impl Drop for BoardSocket {
+  fn drop(&mut self) {
+    udp_close(self.handle);
+  }
+}
+
+let client = SntpClient::new().transport(BoardTransport);
+let server: SocketAddr = "192.0.2.1:123".parse().unwrap();
+let result = client.synchronize(server).unwrap();
+```
+
+The asynchronous traits work the same way, their methods can be implemented with `async fn`.
+Their futures are not required to be `Send`, so single-threaded runtimes can implement them. The
+future of `AsyncSntpClient::synchronize()` borrows the client across await points, so it is
+`Send` only if the futures and the socket of the transport, the server address and the steady
+clock are `Send`, and the transport and the clocks are `Sync` (the default transport and clocks
+are).
+`AsyncSntpClient` is also available without the `async` feature, so a custom asynchronous
+transport does not pull in `tokio`: create the client with
+`AsyncSntpClient::with_config_and_transport()`.
 
 ## IPv6 support
 
@@ -227,6 +318,7 @@ mod ntp_time;
 mod packet;
 mod result;
 mod to_server_addrs;
+mod transport;
 
 pub use clock::{StdSteadyClock, StdWallClock, SteadyClock, WallClock};
 pub use error::{ConversionError, KissCode, ProtocolError, SynchronizationError};
@@ -234,6 +326,12 @@ pub use ntp_time::{NtpDate, NtpDuration, NtpTimestamp};
 pub use packet::{LeapIndicator, ReferenceIdentifier};
 pub use result::SynchronizationResult;
 pub use to_server_addrs::ToServerAddrs;
+pub use transport::{
+    AsyncTransport, AsyncTransportSocket, StdUdpSocket, StdUdpTransport, Transport,
+    TransportOptions, TransportSocket,
+};
+#[cfg(feature = "async")]
+pub use transport::{TokioUdpSocket, TokioUdpTransport};
 
 use clock::Clock;
 use core_logic::{Reply, Request};
@@ -241,11 +339,6 @@ use packet::Packet;
 use std::default::Default;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
-
-#[cfg(feature = "async")]
-use tokio::time::timeout;
-
-const SNTP_PORT: u16 = 123;
 
 /// Client configuration
 ///
@@ -374,8 +467,7 @@ impl<W, S> Config<W, S> {
     /// default is [`StdSteadyClock`], which reads [`std::time::Instant`]. See [`SteadyClock`] for
     /// details.
     ///
-    /// It does not affect the timeout, that is measured by the operating system (or by `tokio`
-    /// in the asynchronous API).
+    /// It does not affect the timeout, that is measured by the transport.
     ///
     /// # Example
     ///
@@ -392,6 +484,14 @@ impl<W, S> Config<W, S> {
             connect_ip: self.connect_ip,
             wall_clock: self.wall_clock,
             steady_clock,
+        }
+    }
+
+    fn transport_options(&self) -> TransportOptions {
+        TransportOptions {
+            bind_address: self.bind_address,
+            connect: self.connect_ip,
+            timeout: self.timeout,
         }
     }
 }
@@ -421,12 +521,15 @@ impl Default for Config {
 ///
 /// This is the main entry point of the blocking API.
 ///
-/// The type parameters are the clocks used for synchronization, by default the clocks of the
-/// standard library. They are set in the [`Config`], see [`Config::wall_clock()`] and
-/// [`Config::steady_clock()`].
+/// The first two type parameters are the clocks used for synchronization, by default the clocks
+/// of the standard library. They are set in the [`Config`], see [`Config::wall_clock()`] and
+/// [`Config::steady_clock()`]. The third one is the [`Transport`] which carries the packets. It
+/// is set with [`transport()`](Self::transport) or
+/// [`with_config_and_transport()`](Self::with_config_and_transport).
 #[derive(Clone, Debug, Hash)]
-pub struct SntpClient<W = StdWallClock, S = StdSteadyClock> {
+pub struct SntpClient<W = StdWallClock, S = StdSteadyClock, T = StdUdpTransport> {
     config: Config<W, S>,
+    transport: T,
 }
 
 impl SntpClient {
@@ -446,6 +549,9 @@ impl SntpClient {
 
 impl<W: WallClock, S: SteadyClock> SntpClient<W, S> {
     /// Creates a new instance with the specified configuration
+    ///
+    /// It uses the default transport, [`StdUdpTransport`].
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -454,7 +560,44 @@ impl<W: WallClock, S: SteadyClock> SntpClient<W, S> {
     /// let client = SntpClient::with_config(Config::default());
     /// ```
     pub fn with_config(config: Config<W, S>) -> SntpClient<W, S> {
-        SntpClient { config }
+        SntpClient {
+            config,
+            transport: StdUdpTransport,
+        }
+    }
+}
+
+impl<W: WallClock, S: SteadyClock, T> SntpClient<W, S, T> {
+    /// Creates a new instance with the specified configuration and transport
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rsntp::{Config, SntpClient, StdUdpTransport};
+    ///
+    /// let client = SntpClient::with_config_and_transport(Config::default(), StdUdpTransport);
+    /// ```
+    pub fn with_config_and_transport(config: Config<W, S>, transport: T) -> SntpClient<W, S, T> {
+        SntpClient { config, transport }
+    }
+
+    /// Sets the transport
+    ///
+    /// The transport sends the request to the server and receives the reply. The default is
+    /// [`StdUdpTransport`]. See [`Transport`] for details.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rsntp::{SntpClient, StdUdpTransport};
+    ///
+    /// let client = SntpClient::new().transport(StdUdpTransport);
+    /// ```
+    pub fn transport<T2>(self, transport: T2) -> SntpClient<W, S, T2> {
+        SntpClient {
+            config: self.config,
+            transport,
+        }
     }
 
     /// Synchronize with the server
@@ -463,7 +606,9 @@ impl<W: WallClock, S: SteadyClock> SntpClient<W, S> {
     /// and can block for a long time. After sending the request, it waits for a timeout; if no
     /// reply is received, an error is returned.
     ///
-    /// If the supplied server address resolves to multiple addresses, only the first one is used.
+    /// The server address can be of any type the transport accepts, the default transport
+    /// accepts any [`ToServerAddrs`]. If the supplied server address resolves to multiple
+    /// addresses, only the first one is used.
     ///
     /// # Example
     ///
@@ -473,38 +618,34 @@ impl<W: WallClock, S: SteadyClock> SntpClient<W, S> {
     /// let client = SntpClient::new();
     /// let result = client.synchronize("pool.ntp.org");
     /// ```
-    pub fn synchronize<A: ToServerAddrs>(
+    pub fn synchronize<A>(
         &self,
         server_address: A,
-    ) -> Result<SynchronizationResult<S>, SynchronizationError> {
-        let socket = std::net::UdpSocket::bind(self.config.bind_address)?;
-        let remote_address = server_address.to_server_addrs(SNTP_PORT);
-
-        socket.set_read_timeout(Some(self.config.timeout))?;
-        if self.config.connect_ip {
-            socket.connect(&remote_address)?;
-        }
+    ) -> Result<SynchronizationResult<S>, SynchronizationError>
+    where
+        T: Transport<A>,
+    {
+        let mut socket = self
+            .transport
+            .open(server_address, &self.config.transport_options())?;
 
         let clock = Clock::start(&self.config.wall_clock, &self.config.steady_clock);
         let request = Request::new_with_transmit_time(clock.now());
         let mut receive_buffer = [0; Packet::ENCODED_LEN];
 
-        if self.config.connect_ip {
-            socket.send(&request.as_bytes())?;
-        } else {
-            socket.send_to(&request.as_bytes(), &remote_address)?;
-        }
-        let (bytes_received, server_address) = socket.recv_from(&mut receive_buffer)?;
+        socket.send(&request.as_bytes())?;
+        let (bytes_received, server_address) = socket.recv(&mut receive_buffer)?;
         let reply_time = clock.now();
 
-        let reply = Reply::new_with_reply_time(
+        Reply::from_received_bytes(
             request,
-            Packet::from_bytes(&receive_buffer[..bytes_received], server_address)?,
+            &receive_buffer,
+            bytes_received,
+            server_address,
             reply_time,
             clock,
-        );
-
-        reply.process()
+        )?
+        .process()
     }
 
     /// Sets synchronization timeout
@@ -567,16 +708,39 @@ impl Default for SntpClient {
 
 /// Asynchronous client instance
 ///
-/// Only available when async feature is enabled (which is the default)
+/// This is the main entry point of the asynchronous API.
+///
+/// The first two type parameters are the clocks used for synchronization, by default the clocks
+/// of the standard library. They are set in the [`Config`], see [`Config::wall_clock()`] and
+/// [`Config::steady_clock()`]. The third one is the [`AsyncTransport`] which carries the packets.
+/// It is set with [`transport()`](Self::transport) or
+/// [`with_config_and_transport()`](Self::with_config_and_transport).
+///
+/// The default transport, the type parameter defaults, [`new()`](Self::new) and
+/// [`with_config()`](Self::with_config) are only available when the `async` feature is enabled
+/// (which is the default). Without it, the client can be used with a custom transport.
+#[cfg(feature = "async")]
+pub struct AsyncSntpClient<W = StdWallClock, S = StdSteadyClock, T = TokioUdpTransport> {
+    config: Config<W, S>,
+    transport: T,
+}
+
+/// Asynchronous client instance
 ///
 /// This is the main entry point of the asynchronous API.
 ///
-/// The type parameters are the clocks used for synchronization, by default the clocks of the
-/// standard library. They are set in the [`Config`], see [`Config::wall_clock()`] and
-/// [`Config::steady_clock()`].
-#[cfg(feature = "async")]
-pub struct AsyncSntpClient<W = StdWallClock, S = StdSteadyClock> {
+/// The first two type parameters are the clocks used for synchronization. They are set in the
+/// [`Config`], see [`Config::wall_clock()`] and [`Config::steady_clock()`]. The third one is the
+/// [`AsyncTransport`] which carries the packets. It is set with
+/// [`with_config_and_transport()`](Self::with_config_and_transport).
+///
+/// The default transport `TokioUdpTransport`, the type parameter defaults, `new()` and
+/// `with_config()` are only available when the `async` feature is enabled (which is the
+/// default).
+#[cfg(not(feature = "async"))]
+pub struct AsyncSntpClient<W, S, T> {
     config: Config<W, S>,
+    transport: T,
 }
 
 #[cfg(feature = "async")]
@@ -611,67 +775,104 @@ impl<W: WallClock, S: SteadyClock> AsyncSntpClient<W, S> {
     /// let client = AsyncSntpClient::with_config(Config::default());
     /// ```
     pub fn with_config(config: Config<W, S>) -> AsyncSntpClient<W, S> {
-        AsyncSntpClient { config }
+        AsyncSntpClient {
+            config,
+            transport: TokioUdpTransport,
+        }
     }
+}
 
-    /// Synchronize with the server
-    ///
-    /// Only available when async feature is enabled (which is the default)
-    ///
-    /// Sends a request to the server and processes the reply. If no reply is received within timeout,
-    /// then an error is returned. If the supplied server address resolves to multiple addresses,
-    /// only the first one is used.
+impl<W: WallClock, S: SteadyClock, T> AsyncSntpClient<W, S, T> {
+    /// Creates a new instance with the specified configuration and transport
     ///
     /// # Example
     ///
     /// ```no_run
+    /// # #[cfg(feature = "async")] {
+    /// use rsntp::{AsyncSntpClient, Config, TokioUdpTransport};
+    ///
+    /// let client = AsyncSntpClient::with_config_and_transport(Config::default(), TokioUdpTransport);
+    /// # }
+    /// ```
+    pub fn with_config_and_transport(
+        config: Config<W, S>,
+        transport: T,
+    ) -> AsyncSntpClient<W, S, T> {
+        AsyncSntpClient { config, transport }
+    }
+
+    /// Sets the transport
+    ///
+    /// The transport sends the request to the server and receives the reply. The default is
+    /// `TokioUdpTransport`. See [`AsyncTransport`] for details.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "async")] {
+    /// use rsntp::{AsyncSntpClient, TokioUdpTransport};
+    ///
+    /// let client = AsyncSntpClient::new().transport(TokioUdpTransport);
+    /// # }
+    /// ```
+    pub fn transport<T2>(self, transport: T2) -> AsyncSntpClient<W, S, T2> {
+        AsyncSntpClient {
+            config: self.config,
+            transport,
+        }
+    }
+
+    /// Synchronize with the server
+    ///
+    /// Sends a request to the server and processes the reply. If no reply is received within timeout,
+    /// then an error is returned.
+    ///
+    /// The server address can be of any type the transport accepts, the default transport
+    /// accepts any [`ToServerAddrs`]. If the supplied server address resolves to multiple
+    /// addresses, only the first one is used.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "async")] {
     /// use rsntp::{AsyncSntpClient, SynchronizationResult, SynchronizationError};
     ///
     /// async fn local_time() -> Result<SynchronizationResult, SynchronizationError> {
     ///   let client = AsyncSntpClient::new();
-    ///   
+    ///
     ///   client.synchronize("pool.ntp.org").await
     /// }
+    /// # }
     /// ```
-    pub async fn synchronize<A: ToServerAddrs>(
+    pub async fn synchronize<A>(
         &self,
         server_address: A,
-    ) -> Result<SynchronizationResult<S>, SynchronizationError> {
-        let mut receive_buffer = [0; Packet::ENCODED_LEN];
-        let remote_address = server_address.to_server_addrs(SNTP_PORT);
-
-        let socket = tokio::net::UdpSocket::bind(self.config.bind_address).await?;
-        if self.config.connect_ip {
-            socket.connect(&remote_address).await?;
-        }
+    ) -> Result<SynchronizationResult<S>, SynchronizationError>
+    where
+        T: AsyncTransport<A>,
+    {
+        let mut socket = self
+            .transport
+            .open(server_address, &self.config.transport_options())
+            .await?;
 
         let clock = Clock::start(&self.config.wall_clock, &self.config.steady_clock);
         let request = Request::new_with_transmit_time(clock.now());
+        let mut receive_buffer = [0; Packet::ENCODED_LEN];
 
-        if self.config.connect_ip {
-            socket.send(&request.as_bytes()).await?;
-        } else {
-            socket.send_to(&request.as_bytes(), &remote_address).await?;
-        }
-
-        let result_future = timeout(self.config.timeout, socket.recv_from(&mut receive_buffer));
-
-        let (bytes_received, server_address) = result_future.await.map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Timeout while waiting for server reply",
-            )
-        })??;
+        socket.send(&request.as_bytes()).await?;
+        let (bytes_received, server_address) = socket.recv(&mut receive_buffer).await?;
         let reply_time = clock.now();
 
-        let reply = Reply::new_with_reply_time(
+        Reply::from_received_bytes(
             request,
-            Packet::from_bytes(&receive_buffer[..bytes_received], server_address)?,
+            &receive_buffer,
+            bytes_received,
+            server_address,
             reply_time,
             clock,
-        );
-
-        reply.process()
+        )?
+        .process()
     }
 
     /// Sets synchronization timeout
@@ -682,11 +883,13 @@ impl<W: WallClock, S: SteadyClock> AsyncSntpClient<W, S> {
     /// # Example
     ///
     /// ```no_run
+    /// # #[cfg(feature = "async")] {
     /// use rsntp::AsyncSntpClient;
     /// use std::time::Duration;
     ///
     /// let mut client = AsyncSntpClient::new();
     /// client.set_timeout(Duration::from_secs(10));
+    /// # }
     /// ```
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.config.timeout = timeout;
@@ -702,10 +905,12 @@ impl<W: WallClock, S: SteadyClock> AsyncSntpClient<W, S> {
     /// # Example
     ///
     /// ```no_run
+    /// # #[cfg(feature = "async")] {
     /// use rsntp::AsyncSntpClient;
     ///
     /// let mut client = AsyncSntpClient::new();
     /// client.set_bind_address("192.168.0.1:0".parse().unwrap());
+    /// # }
     /// ```
     pub fn set_bind_address(&mut self, address: SocketAddr) {
         self.config.bind_address = address;
@@ -716,10 +921,12 @@ impl<W: WallClock, S: SteadyClock> AsyncSntpClient<W, S> {
     /// # Example
     ///
     /// ```no_run
+    /// # #[cfg(feature = "async")] {
     /// use rsntp::{Config, AsyncSntpClient};
     ///
     /// let client = AsyncSntpClient::new();
     /// let config = Config::default().bind_address("192.168.0.1:0".parse().unwrap());
+    /// # }
     /// ```
     pub fn set_config(&mut self, config: Config<W, S>) {
         self.config = config
@@ -730,5 +937,239 @@ impl<W: WallClock, S: SteadyClock> AsyncSntpClient<W, S> {
 impl Default for AsyncSntpClient {
     fn default() -> Self {
         AsyncSntpClient::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::io;
+    use std::time::Instant;
+
+    #[test]
+    fn blocking_client_synchronizes_through_custom_transport() {
+        // A server whose clock is 10 s ahead, replying instantly
+        struct MockTransport;
+        struct MockSocket {
+            reply: Option<[u8; Packet::ENCODED_LEN]>,
+        }
+
+        impl Transport<SocketAddr> for MockTransport {
+            type Socket = MockSocket;
+
+            fn open(
+                &self,
+                server: SocketAddr,
+                options: &TransportOptions,
+            ) -> io::Result<MockSocket> {
+                assert_eq!(server, "192.0.2.1:123".parse().unwrap());
+                assert_eq!(
+                    *options,
+                    TransportOptions {
+                        bind_address: "127.0.0.1:0".parse().unwrap(),
+                        connect: false,
+                        timeout: Duration::from_secs(7),
+                    }
+                );
+                Ok(MockSocket { reply: None })
+            }
+        }
+
+        impl TransportSocket for MockSocket {
+            fn send(&mut self, data: &[u8]) -> io::Result<()> {
+                // The transmit timestamp of the request (T1), in 2^-32 s since the era start
+                let transmit_time = u64::from_be_bytes(data[40..48].try_into().unwrap());
+                let server_time = transmit_time.wrapping_add(10 << 32).to_be_bytes();
+                let mut reply = [0u8; Packet::ENCODED_LEN];
+                reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
+                reply[1] = 1; // stratum
+                reply[12..16].copy_from_slice(b"GPS\0");
+                reply[24..32].copy_from_slice(&data[40..48]);
+                reply[32..40].copy_from_slice(&server_time);
+                reply[40..48].copy_from_slice(&server_time);
+                self.reply = Some(reply);
+                Ok(())
+            }
+
+            fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                let reply = self.reply.take().expect("recv before send");
+                buffer[..reply.len()].copy_from_slice(&reply);
+                Ok((reply.len(), "192.0.2.1:123".parse().unwrap()))
+            }
+        }
+
+        let config = Config::default()
+            .bind_address("127.0.0.1:0".parse().unwrap())
+            .connect_ip(false)
+            .timeout(Duration::from_secs(7));
+        let client = SntpClient::with_config_and_transport(config, MockTransport);
+
+        let steady_time = Instant::now();
+        let result = client
+            .synchronize("192.0.2.1:123".parse::<SocketAddr>().unwrap())
+            .unwrap();
+        let elapsed = steady_time.elapsed();
+
+        // offset = (2 * (T2 - T1) - delay) / 2, rounded towards zero
+        let delay = result.round_trip_delay();
+        assert!(delay >= NtpDuration::ZERO);
+        assert!(delay.abs_as_std_duration() <= elapsed);
+        assert_eq!(
+            result.clock_offset(),
+            NtpDuration::from_raw((2 * (10 << 32) - delay.to_raw()) / 2)
+        );
+        assert_eq!(result.stratum(), 1);
+        assert_eq!(result.reference_identifier().to_string(), "GPS");
+    }
+
+    #[test]
+    fn client_accepts_reply_length_beyond_buffer() {
+        // recv() copies a valid 48-byte reply, but returns 68 as its length (as if it returned the
+        // length of a longer datagram, e.g. one with extension fields, instead of the bytes copied)
+        struct MockTransport;
+        struct MockSocket {
+            reply: Option<[u8; Packet::ENCODED_LEN]>,
+        }
+
+        impl Transport<SocketAddr> for MockTransport {
+            type Socket = MockSocket;
+
+            fn open(
+                &self,
+                _server: SocketAddr,
+                _options: &TransportOptions,
+            ) -> io::Result<MockSocket> {
+                Ok(MockSocket { reply: None })
+            }
+        }
+
+        impl TransportSocket for MockSocket {
+            fn send(&mut self, data: &[u8]) -> io::Result<()> {
+                let mut reply = [0u8; Packet::ENCODED_LEN];
+                reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
+                reply[1] = 1; // stratum
+                reply[24..32].copy_from_slice(&data[40..48]);
+                reply[32..40].copy_from_slice(&data[40..48]);
+                reply[40..48].copy_from_slice(&data[40..48]);
+                self.reply = Some(reply);
+                Ok(())
+            }
+
+            fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                let reply = self.reply.take().expect("recv before send");
+                buffer[..reply.len()].copy_from_slice(&reply);
+                // More than the 48 bytes that fit into the buffer
+                Ok((68, "192.0.2.1:123".parse().unwrap()))
+            }
+        }
+
+        let client = SntpClient::new().transport(MockTransport);
+        let result = client
+            .synchronize("192.0.2.1:123".parse::<SocketAddr>().unwrap())
+            .unwrap();
+
+        assert_eq!(result.stratum(), 1);
+    }
+
+    #[test]
+    fn blocking_client_returns_transport_error() {
+        struct MockTransport;
+        struct MockSocket;
+
+        impl Transport<&str> for MockTransport {
+            type Socket = MockSocket;
+
+            fn open(&self, _server: &str, _options: &TransportOptions) -> io::Result<MockSocket> {
+                Ok(MockSocket)
+            }
+        }
+
+        impl TransportSocket for MockSocket {
+            fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn recv(&mut self, _buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "no reply"))
+            }
+        }
+
+        let client = SntpClient::new().transport(MockTransport);
+        let error = client.synchronize("mock.server").unwrap_err();
+
+        assert!(matches!(
+            error,
+            SynchronizationError::IOError(ref io_error) if io_error.kind() == io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn async_client_synchronizes_through_custom_transport() {
+        // A server whose clock is 10 s behind, replying instantly
+        struct MockTransport;
+        struct MockSocket {
+            reply: Option<[u8; Packet::ENCODED_LEN]>,
+        }
+
+        impl AsyncTransport<SocketAddr> for MockTransport {
+            type Socket = MockSocket;
+
+            async fn open(
+                &self,
+                server: SocketAddr,
+                options: &TransportOptions,
+            ) -> io::Result<MockSocket> {
+                assert_eq!(server, "[2001:db8::1]:123".parse().unwrap());
+                assert!(options.connect);
+                Ok(MockSocket { reply: None })
+            }
+        }
+
+        impl AsyncTransportSocket for MockSocket {
+            async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+                // The transmit timestamp of the request (T1), in 2^-32 s since the era start
+                let transmit_time = u64::from_be_bytes(data[40..48].try_into().unwrap());
+                let server_time = transmit_time.wrapping_sub(10 << 32).to_be_bytes();
+                let mut reply = [0u8; Packet::ENCODED_LEN];
+                reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
+                reply[1] = 2; // stratum
+                reply[12..16].copy_from_slice(&[1, 2, 3, 4]);
+                reply[24..32].copy_from_slice(&data[40..48]);
+                reply[32..40].copy_from_slice(&server_time);
+                reply[40..48].copy_from_slice(&server_time);
+                self.reply = Some(reply);
+                Ok(())
+            }
+
+            async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                let reply = self.reply.take().expect("recv before send");
+                buffer[..reply.len()].copy_from_slice(&reply);
+                Ok((reply.len(), "[2001:db8::1]:123".parse().unwrap()))
+            }
+        }
+
+        let client = AsyncSntpClient::with_config_and_transport(Config::default(), MockTransport);
+
+        let steady_time = Instant::now();
+        let future =
+            std::pin::pin!(client.synchronize("[2001:db8::1]:123".parse::<SocketAddr>().unwrap()));
+        // The mock never blocks, so a single poll completes the synchronization
+        let result =
+            match future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(result) => result.unwrap(),
+                std::task::Poll::Pending => panic!("mock transport future is pending"),
+            };
+        let elapsed = steady_time.elapsed();
+
+        // offset = (2 * (T2 - T1) - delay) / 2, rounded towards zero
+        let delay = result.round_trip_delay();
+        assert!(delay >= NtpDuration::ZERO);
+        assert!(delay.abs_as_std_duration() <= elapsed);
+        assert_eq!(
+            result.clock_offset(),
+            NtpDuration::from_raw((-2 * (10 << 32) - delay.to_raw()) / 2)
+        );
+        assert_eq!(result.stratum(), 2);
     }
 }

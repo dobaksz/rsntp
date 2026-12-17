@@ -8,6 +8,7 @@ library for Rust.
 
 `rsntp` provides an API to synchronize time with SNTPv4 time servers with the following features:
 * Provides both a synchronous (blocking) and an (optional) asynchronous, `tokio` based API
+* Custom clocks and UDP transports, e.g. for embedded systems or other async runtimes
 * Optional support for the `time` crate
 * IPv6 support
 
@@ -64,6 +65,10 @@ and the wire format timestamp is available as `NtpTimestamp`:
 * `Config`, `SntpClient`, `AsyncSntpClient` and `SynchronizationResult` have type parameters for the
   clocks (see [Custom clocks](#custom-clocks)). They default to the clocks of the standard
   library, so code which does not name them keeps compiling.
+* `SntpClient` and `AsyncSntpClient` have a third type parameter for the UDP transport (see
+  [Custom transport](#custom-transport)). It defaults to the `std` and `tokio` based transports.
+  The read timeout of the blocking client is reported as `std::io::ErrorKind::TimedOut` on all
+  platforms (on Unix it used to be `WouldBlock`).
 
 Support for the `chrono` crate was removed, because it is unmaintained. The `chrono` feature,
 `SntpDateTime::into_chrono_datetime()`, `SntpDuration::into_chrono_duration()` and the
@@ -105,7 +110,8 @@ println!("UTC time is: {}", utc_time);
 
 The asynchronous API is enabled by default, but you can disable it. Disabling it
 has the advantage that it removes the dependency to `tokio`, which reduces
-the amount of dependencies significantly.
+the amount of dependencies significantly. `AsyncSntpClient` is still available with a custom
+transport (see [Custom transport](#custom-transport)).
 
 ```toml
 [dependencies]
@@ -190,12 +196,91 @@ let result = client.synchronize("pool.ntp.org").unwrap();
 let unix_timestamp_utc = result.datetime().unix_timestamp().unwrap();
 ```
 
-The custom clocks are not used for the timeout, that is still measured by the operating system
-(or by `tokio` in the asynchronous API).
+The custom clocks are not used for the timeout, that is measured by the transport (see
+[Custom transport](#custom-transport)).
 
 For a complete example see `examples/posix_clocks.rs`, which builds the clocks on the POSIX
 `clock_gettime()`. On Linux its steady clock is `CLOCK_BOOTTIME`, which also counts while the
 system is suspended.
+
+## Custom transport
+
+By default, the blocking client sends and receives the packets with `std::net::UdpSocket`, the
+asynchronous client with `tokio::net::UdpSocket`. To use another network stack (e.g. on an
+embedded system) or another async runtime, implement the `Transport` and `TransportSocket`
+traits (blocking) or the `AsyncTransport` and `AsyncTransportSocket` traits (asynchronous), and
+set the transport with `transport()` or `with_config_and_transport()` of the client.
+
+For each synchronization the client opens a socket with the transport, sends one request and
+waits for one reply. `open()` receives the server address passed to `synchronize()`, its type is
+the type parameter of the transport trait: the default transports accept any `ToServerAddrs`, a
+transport without name lookup can accept e.g. only `SocketAddr`. It also receives the
+`TransportOptions` of the `Config` (bind address, whether to connect, timeout). A transport may
+ignore the options it cannot apply, but `recv()` must give up after the timeout. Errors are
+reported as `std::io::Error`, errors of other network stacks can be wrapped with
+`std::io::Error::other()`.
+
+```rust
+use rsntp::{SntpClient, Transport, TransportOptions, TransportSocket};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+// udp_open(), udp_send(), udp_receive() and udp_close() stand for the network stack of the board
+
+/// A transport over the network stack of the board, which has no name lookup
+struct BoardTransport;
+
+struct BoardSocket {
+  handle: u32,
+  server: SocketAddr,
+  timeout: Duration,
+}
+
+impl Transport<SocketAddr> for BoardTransport {
+  type Socket = BoardSocket;
+
+  fn open(&self, server: SocketAddr, options: &TransportOptions) -> io::Result<BoardSocket> {
+    Ok(BoardSocket {
+      handle: udp_open(options.bind_address.port())?,
+      server,
+      timeout: options.timeout,
+    })
+  }
+}
+
+impl TransportSocket for BoardSocket {
+  fn send(&mut self, data: &[u8]) -> io::Result<()> {
+    udp_send(self.handle, self.server, data)
+  }
+
+  // Returns the length of the reply and the address of its sender
+  fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    udp_receive(self.handle, buffer, self.timeout)
+  }
+}
+
+// The client drops the socket at the end of each synchronization
+impl Drop for BoardSocket {
+  fn drop(&mut self) {
+    udp_close(self.handle);
+  }
+}
+
+let client = SntpClient::new().transport(BoardTransport);
+let server: SocketAddr = "192.0.2.1:123".parse().unwrap();
+let result = client.synchronize(server).unwrap();
+```
+
+The asynchronous traits work the same way, their methods can be implemented with `async fn`.
+Their futures are not required to be `Send`, so single-threaded runtimes can implement them. The
+future of `AsyncSntpClient::synchronize()` borrows the client across await points, so it is
+`Send` only if the futures and the socket of the transport, the server address and the steady
+clock are `Send`, and the transport and the clocks are `Sync` (the default transport and clocks
+are).
+`AsyncSntpClient` is also available without the `async` feature, so a custom asynchronous
+transport does not pull in `tokio`: create the client with
+`AsyncSntpClient::with_config_and_transport()`.
 
 ## IPv6 support
 
