@@ -25,8 +25,16 @@ impl Request {
         }
     }
 
-    pub fn as_bytes(&self) -> [u8; Packet::ENCODED_LEN] {
-        self.packet.to_bytes()
+    /// Encodes the request into `buffer` and returns the encoded datagram, a prefix of `buffer`
+    ///
+    /// Currently it is only the header, extension fields will be appended after it.
+    ///
+    /// # Panics
+    ///
+    /// If `buffer` is too short for the request; [`Packet::MAX_LEN`] bytes are always enough.
+    pub fn encode<'a>(&self, buffer: &'a mut [u8]) -> &'a [u8] {
+        let len = self.packet.encode(buffer);
+        &buffer[..len]
     }
 
     fn into_packet(self) -> Packet {
@@ -60,7 +68,8 @@ impl<S: SteadyClock> Reply<S> {
     ///
     /// `bytes_received` is the length reported by the transport. A length beyond the buffer is
     /// treated as a datagram truncated to the buffer, so a misbehaving transport cannot cause a
-    /// panic.
+    /// panic. The reply may be longer than the header; the extension fields and/or MAC after it
+    /// are ignored for now.
     pub fn from_received_bytes(
         request: Request,
         receive_buffer: &[u8],
@@ -299,10 +308,11 @@ mod tests {
     fn sync_fails_if_decoded_reply_contains_zero_transmit_timestamp() {
         let now = SystemTime::now();
         let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
-        let request_bytes = request.as_bytes();
+        let mut request_buffer = [0; Packet::MAX_LEN];
+        let request_bytes = request.encode(&mut request_buffer);
 
         // Server reply (LI 0, version 4, mode 4, stratum 1, "LOCL") with an all-zero transmit field
-        let mut raw = [0u8; Packet::ENCODED_LEN];
+        let mut raw = [0u8; Packet::HEADER_LEN];
         raw[0] = 0x24;
         raw[1] = 0x01;
         raw[12..16].copy_from_slice(b"LOCL");
@@ -330,6 +340,64 @@ mod tests {
             err,
             SynchronizationError::ProtocolError(ProtocolError::InvalidTransmitTimestamp)
         ));
+    }
+
+    #[test]
+    fn request_is_encoded_as_header_only() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
+        let mut buffer = [0xff; Packet::MAX_LEN];
+
+        let encoded = request.encode(&mut buffer);
+
+        assert_eq!(encoded.len(), Packet::HEADER_LEN);
+        assert_eq!(encoded[0], 0x23); // LI 0, version 4, mode 3 (client)
+        assert!(encoded[1..40].iter().all(|&byte| byte == 0));
+        assert_eq!(
+            encoded[40..48],
+            NtpDate::from_system_time(now).timestamp().to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn reply_with_extension_fields_is_accepted() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let request = Request::new_with_transmit_time(NtpDate::from_system_time(now));
+        let transmit_bytes = NtpDate::from_system_time(now).timestamp().to_be_bytes();
+        let server_bytes = (NtpDate::from_system_time(now) + NtpDuration::from_secs(5))
+            .timestamp()
+            .to_be_bytes();
+
+        // A full buffer: a server reply (LI 0, version 4, mode 4, stratum 1, "LOCL") followed by
+        // extension fields up to the end of the buffer
+        let mut buffer = [0x5a; Packet::MAX_LEN];
+        buffer[..Packet::HEADER_LEN].fill(0);
+        buffer[0] = 0x24;
+        buffer[1] = 0x01;
+        buffer[12..16].copy_from_slice(b"LOCL");
+        buffer[24..32].copy_from_slice(&transmit_bytes);
+        buffer[32..40].copy_from_slice(&server_bytes);
+        buffer[40..48].copy_from_slice(&server_bytes);
+
+        let result = Reply::from_received_bytes(
+            request,
+            &buffer,
+            buffer.len(),
+            "127.0.0.1:123".parse().unwrap(),
+            NtpDate::from_system_time(now),
+            Clock::new(
+                StdSteadyClock,
+                NtpDate::from_system_time(now),
+                std::time::Instant::now(),
+            ),
+        )
+        .unwrap()
+        .process()
+        .unwrap();
+
+        assert_eq!(result.round_trip_delay(), NtpDuration::ZERO);
+        assert_eq!(result.clock_offset(), NtpDuration::from_secs(5));
+        assert_eq!(result.reference_identifier().to_string(), "LOCL");
     }
 
     #[test]

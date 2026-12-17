@@ -12,6 +12,7 @@
 - Custom UDP transports, e.g. for embedded network stacks or other async runtimes: the `Transport` / `TransportSocket` (blocking) and `AsyncTransport` / `AsyncTransportSocket` (asynchronous) traits, set with `transport()` or `with_config_and_transport()` of the clients. The existing implementations are the defaults: `StdUdpTransport` and `TokioUdpTransport`. `Config`'s bind address, `connect_ip` and timeout are passed to the transport as `TransportOptions`
 - **Breaking:** `SntpClient` and `AsyncSntpClient` have a third type parameter for the transport, defaulting to `StdUdpTransport` / `TokioUdpTransport`. `synchronize()` accepts any server address type the transport accepts (any `ToServerAddrs` for the default transports)
 - `AsyncSntpClient` is available without the `async` feature (which now only adds the `tokio` based default transport, the type parameter defaults, `new()` and `with_config()`), so a custom asynchronous transport does not need `tokio`
+- Replies longer than the 48-byte NTP header (with extension fields or a MAC) are received whole into a 1024-byte buffer and their header is used; previously the receive buffer was 48 bytes, so on platforms which fail instead of truncating a longer datagram (e.g. Windows) such replies were an error
 - **Breaking:** the read timeout of the blocking client is reported as `std::io::ErrorKind::TimedOut` on all platforms (on Unix it used to be `WouldBlock`)
 
 ## 4.1.2

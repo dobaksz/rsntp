@@ -52,14 +52,18 @@ pub trait Transport<A> {
 /// A socket opened by a blocking [`Transport`]
 pub trait TransportSocket {
     /// Sends the request datagram to the server
+    ///
+    /// `data` is the whole datagram. It is the 48-byte NTP header now, but it may be longer when
+    /// extension fields are sent, so the transport must not assume a fixed length.
     fn send(&mut self, data: &[u8]) -> io::Result<()>;
 
     /// Waits for the reply datagram
     ///
     /// Copies the datagram into `buffer` and returns the number of bytes copied and the address of
-    /// its sender. A datagram longer than `buffer` is truncated to it (the client only needs the
-    /// first [`buffer.len()`](slice::len) bytes); if the returned length exceeds the buffer anyway,
-    /// the client treats it as such a truncated datagram.
+    /// its sender. The buffer is large enough for replies with extension fields (currently
+    /// 1024 bytes), so the whole datagram must be copied, not only the 48-byte NTP header. A
+    /// datagram longer than `buffer` is truncated to it; if the returned length exceeds the buffer
+    /// anyway, the client treats it as such a truncated datagram.
     ///
     /// If no reply is received within the timeout of the [`TransportOptions`], it returns an
     /// error, preferably of kind [`io::ErrorKind::TimedOut`].
@@ -98,14 +102,18 @@ pub trait AsyncTransport<A> {
 /// A socket opened by an [`AsyncTransport`]
 pub trait AsyncTransportSocket {
     /// Sends the request datagram to the server
+    ///
+    /// `data` is the whole datagram. It is the 48-byte NTP header now, but it may be longer when
+    /// extension fields are sent, so the transport must not assume a fixed length.
     fn send(&mut self, data: &[u8]) -> impl Future<Output = io::Result<()>>;
 
     /// Waits for the reply datagram
     ///
     /// Copies the datagram into `buffer` and returns the number of bytes copied and the address of
-    /// its sender. A datagram longer than `buffer` is truncated to it (the client only needs the
-    /// first [`buffer.len()`](slice::len) bytes); if the returned length exceeds the buffer anyway,
-    /// the client treats it as such a truncated datagram.
+    /// its sender. The buffer is large enough for replies with extension fields (currently
+    /// 1024 bytes), so the whole datagram must be copied, not only the 48-byte NTP header. A
+    /// datagram longer than `buffer` is truncated to it; if the returned length exceeds the buffer
+    /// anyway, the client treats it as such a truncated datagram.
     ///
     /// If no reply is received within the timeout of the [`TransportOptions`], it returns an
     /// error, preferably of kind [`io::ErrorKind::TimedOut`].
@@ -255,9 +263,13 @@ mod tests {
                 .unwrap();
             let server_address = server.local_addr().unwrap();
             let server_thread = std::thread::spawn(move || {
-                let mut request = [0u8; 48];
-                let (_, client_address) = server.recv_from(&mut request).unwrap();
-                let mut reply = [0u8; 48];
+                let mut request = [0u8; 1024];
+                let (request_len, client_address) = server.recv_from(&mut request).unwrap();
+                assert_eq!(request_len, 48);
+                // The header followed by a 24-byte MAC, which the client ignores. Some platforms
+                // (e.g. Windows) fail instead of truncating a datagram longer than the buffer.
+                let mut reply = [0xab; 72];
+                reply[..48].fill(0);
                 reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
                 reply[1] = 1; // stratum
                 reply[24..32].copy_from_slice(&request[40..48]);
@@ -311,9 +323,13 @@ mod tests {
                 .unwrap();
             let server_address = server.local_addr().unwrap();
             let server_thread = std::thread::spawn(move || {
-                let mut request = [0u8; 48];
-                let (_, client_address) = server.recv_from(&mut request).unwrap();
-                let mut reply = [0u8; 48];
+                let mut request = [0u8; 1024];
+                let (request_len, client_address) = server.recv_from(&mut request).unwrap();
+                assert_eq!(request_len, 48);
+                // The header followed by a 24-byte MAC, which the client ignores. Some platforms
+                // (e.g. Windows) fail instead of truncating a datagram longer than the buffer.
+                let mut reply = [0xab; 72];
+                reply[..48].fill(0);
                 reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
                 reply[1] = 1; // stratum
                 reply[24..32].copy_from_slice(&request[40..48]);

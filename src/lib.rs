@@ -634,15 +634,16 @@ impl<W: WallClock, S: SteadyClock, T> SntpClient<W, S, T> {
 
         let clock = Clock::start(&self.config.wall_clock, &self.config.steady_clock);
         let request = Request::new_with_transmit_time(clock.now());
-        let mut receive_buffer = [0; Packet::ENCODED_LEN];
+        // Holds the request, then the reply; both may carry extension fields after the header
+        let mut buffer = [0; Packet::MAX_LEN];
 
-        socket.send(&request.as_bytes())?;
-        let (bytes_received, server_address) = socket.recv(&mut receive_buffer)?;
+        socket.send(request.encode(&mut buffer))?;
+        let (bytes_received, server_address) = socket.recv(&mut buffer)?;
         let reply_time = clock.now();
 
         Reply::from_received_bytes(
             request,
-            &receive_buffer,
+            &buffer,
             bytes_received,
             server_address,
             reply_time,
@@ -861,15 +862,16 @@ impl<W: WallClock, S: SteadyClock, T> AsyncSntpClient<W, S, T> {
 
         let clock = Clock::start(&self.config.wall_clock, &self.config.steady_clock);
         let request = Request::new_with_transmit_time(clock.now());
-        let mut receive_buffer = [0; Packet::ENCODED_LEN];
+        // Holds the request, then the reply; both may carry extension fields after the header
+        let mut buffer = [0; Packet::MAX_LEN];
 
-        socket.send(&request.as_bytes()).await?;
-        let (bytes_received, server_address) = socket.recv(&mut receive_buffer).await?;
+        socket.send(request.encode(&mut buffer)).await?;
+        let (bytes_received, server_address) = socket.recv(&mut buffer).await?;
         let reply_time = clock.now();
 
         Reply::from_received_bytes(
             request,
-            &receive_buffer,
+            &buffer,
             bytes_received,
             server_address,
             reply_time,
@@ -955,7 +957,7 @@ mod tests {
         // A server whose clock is 10 s ahead, replying instantly
         struct MockTransport;
         struct MockSocket {
-            reply: Option<[u8; Packet::ENCODED_LEN]>,
+            reply: Option<[u8; 72]>,
         }
 
         impl Transport<SocketAddr> for MockTransport {
@@ -981,10 +983,14 @@ mod tests {
 
         impl TransportSocket for MockSocket {
             fn send(&mut self, data: &[u8]) -> io::Result<()> {
+                // Only the header is sent, not the whole buffer
+                assert_eq!(data.len(), 48);
                 // The transmit timestamp of the request (T1), in 2^-32 s since the era start
                 let transmit_time = u64::from_be_bytes(data[40..48].try_into().unwrap());
                 let server_time = transmit_time.wrapping_add(10 << 32).to_be_bytes();
-                let mut reply = [0u8; Packet::ENCODED_LEN];
+                // The header followed by a 24-byte MAC, which the client ignores
+                let mut reply = [0xab; 72];
+                reply[..48].fill(0);
                 reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
                 reply[1] = 1; // stratum
                 reply[12..16].copy_from_slice(b"GPS\0");
@@ -996,6 +1002,8 @@ mod tests {
             }
 
             fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                // Room for a reply with extension fields
+                assert_eq!(buffer.len(), 1024);
                 let reply = self.reply.take().expect("recv before send");
                 buffer[..reply.len()].copy_from_slice(&reply);
                 Ok((reply.len(), "192.0.2.1:123".parse().unwrap()))
@@ -1028,11 +1036,11 @@ mod tests {
 
     #[test]
     fn client_accepts_reply_length_beyond_buffer() {
-        // recv() copies a valid 48-byte reply, but returns 68 as its length (as if it returned the
-        // length of a longer datagram, e.g. one with extension fields, instead of the bytes copied)
+        // recv() copies a valid 48-byte reply, but returns a length beyond the buffer (as if it
+        // returned the length of a datagram it truncated instead of the bytes copied)
         struct MockTransport;
         struct MockSocket {
-            reply: Option<[u8; Packet::ENCODED_LEN]>,
+            reply: Option<[u8; Packet::HEADER_LEN]>,
         }
 
         impl Transport<SocketAddr> for MockTransport {
@@ -1049,7 +1057,7 @@ mod tests {
 
         impl TransportSocket for MockSocket {
             fn send(&mut self, data: &[u8]) -> io::Result<()> {
-                let mut reply = [0u8; Packet::ENCODED_LEN];
+                let mut reply = [0u8; Packet::HEADER_LEN];
                 reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
                 reply[1] = 1; // stratum
                 reply[24..32].copy_from_slice(&data[40..48]);
@@ -1062,8 +1070,7 @@ mod tests {
             fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
                 let reply = self.reply.take().expect("recv before send");
                 buffer[..reply.len()].copy_from_slice(&reply);
-                // More than the 48 bytes that fit into the buffer
-                Ok((68, "192.0.2.1:123".parse().unwrap()))
+                Ok((buffer.len() + 20, "192.0.2.1:123".parse().unwrap()))
             }
         }
 
@@ -1112,7 +1119,7 @@ mod tests {
         // A server whose clock is 10 s behind, replying instantly
         struct MockTransport;
         struct MockSocket {
-            reply: Option<[u8; Packet::ENCODED_LEN]>,
+            reply: Option<[u8; 64]>,
         }
 
         impl AsyncTransport<SocketAddr> for MockTransport {
@@ -1131,10 +1138,15 @@ mod tests {
 
         impl AsyncTransportSocket for MockSocket {
             async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+                // Only the header is sent, not the whole buffer
+                assert_eq!(data.len(), 48);
                 // The transmit timestamp of the request (T1), in 2^-32 s since the era start
                 let transmit_time = u64::from_be_bytes(data[40..48].try_into().unwrap());
                 let server_time = transmit_time.wrapping_sub(10 << 32).to_be_bytes();
-                let mut reply = [0u8; Packet::ENCODED_LEN];
+                // The header followed by a 16-byte extension field (RFC 7822), which the client
+                // ignores
+                let mut reply = [0u8; 64];
+                reply[48..52].copy_from_slice(&[0x01, 0x04, 0x00, 0x10]);
                 reply[0] = 0x24; // LI 0, version 4, mode 4 (server)
                 reply[1] = 2; // stratum
                 reply[12..16].copy_from_slice(&[1, 2, 3, 4]);
@@ -1146,6 +1158,8 @@ mod tests {
             }
 
             async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                // Room for a reply with extension fields
+                assert_eq!(buffer.len(), 1024);
                 let reply = self.reply.take().expect("recv before send");
                 buffer[..reply.len()].copy_from_slice(&reply);
                 Ok((reply.len(), "[2001:db8::1]:123".parse().unwrap()))
