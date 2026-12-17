@@ -151,12 +151,13 @@ fn main() {
         .expect("pool.ntp.org has no IPv4 address");
 
     let client = rsntp::SntpClient::new().transport(posix::PosixUdpTransport);
-    let time_info = client.synchronize(server).unwrap();
+    let clock = rsntp::SntpClock::from(client);
+    let time_info = clock.synchronize(server).unwrap();
 
     println!("Server: {server}");
     println!(
-        "Server UTC UNIX timestamp: {}",
-        time_info.datetime().unix_timestamp().unwrap().as_secs()
+        "Synchronized UTC UNIX timestamp: {}",
+        clock.now_ntp().unix_timestamp().unwrap().as_secs()
     );
     println!("Stratum: {}", time_info.stratum());
 }

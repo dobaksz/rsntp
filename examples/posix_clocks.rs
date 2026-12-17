@@ -2,7 +2,7 @@
 //!
 //! The wall clock reads `CLOCK_REALTIME`. The steady clock reads `CLOCK_BOOTTIME` on Linux and
 //! Android, which keeps counting while the system is suspended, unlike `std::time::Instant`
-//! (`CLOCK_MONOTONIC`), so `datetime()` stays correct after a suspend. On other systems it reads
+//! (`CLOCK_MONOTONIC`), so the synchronized clock stays correct after a suspend. On other systems it reads
 //! `CLOCK_MONOTONIC`.
 
 #[cfg(unix)]
@@ -93,8 +93,8 @@ fn main() {
     let config = rsntp::Config::default()
         .wall_clock(posix::PosixWallClock)
         .steady_clock(posix::PosixSteadyClock);
-    let client = rsntp::SntpClient::with_config(config);
-    let time_info = client.synchronize("pool.ntp.org").unwrap();
+    let clock = rsntp::SntpClock::from(rsntp::SntpClient::with_config(config));
+    let time_info = clock.synchronize("pool.ntp.org").unwrap();
 
     let clock_offset = time_info.clock_offset();
     let sign = if clock_offset.signum() < 0 { "-" } else { "" };
@@ -114,8 +114,8 @@ fn main() {
         round_trip_delay.abs_as_std_duration()
     );
     println!(
-        "Server UTC UNIX timestamp: {}",
-        time_info.datetime().unix_timestamp().unwrap().as_secs()
+        "Synchronized UTC UNIX timestamp: {}",
+        clock.now_ntp().unix_timestamp().unwrap().as_secs()
     );
 
     println!("Reference identifier: {}", time_info.reference_identifier());

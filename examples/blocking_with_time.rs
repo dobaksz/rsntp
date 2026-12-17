@@ -3,8 +3,8 @@ use time::{Duration, OffsetDateTime};
 
 #[cfg(feature = "time")]
 fn time_example() {
-    let client = rsntp::SntpClient::new();
-    let time_info = client.synchronize("pool.ntp.org").unwrap();
+    let clock = rsntp::SntpClock::new();
+    let time_info = clock.synchronize("pool.ntp.org").unwrap();
 
     let clock_offset: Duration = time_info.clock_offset().into();
     println!("Clock offset: {clock_offset}");
@@ -12,7 +12,7 @@ fn time_example() {
     let round_trip_delay: Duration = time_info.round_trip_delay().into();
     println!("Round trip delay: {round_trip_delay}");
 
-    let datetime_utc: OffsetDateTime = time_info.datetime().try_into().unwrap();
+    let datetime_utc: OffsetDateTime = clock.now_ntp().try_into().unwrap();
     println!("UTC time: {datetime_utc}");
 
     println!("Reference identifier: {}", time_info.reference_identifier());

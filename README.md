@@ -8,6 +8,8 @@ library for Rust.
 
 `rsntp` provides an API to synchronize time with SNTPv4 time servers with the following features:
 * Provides both a synchronous (blocking) and an (optional) asynchronous, `tokio` based API
+* A synchronized clock (`SntpClock`, `AsyncSntpClock`) which can replace `SystemTime::now()`, and a low-level API
+  which reports the clock offset for your own time keeping
 * Custom clocks and UDP transports, e.g. for embedded systems or other async runtimes
 * Optional support for the `time` crate
 * IPv6 support
@@ -21,33 +23,86 @@ Add this to your `Cargo.toml`:
 rsntp = "4.1.2"
 ```
 
-Obtain the current time with the blocking API:
+`rsntp` has a high-level and a low-level API. The high-level API is `SntpClock`, a clock whose
+`now()` can replace `SystemTime::now()`. Obtain the current time with the blocking API:
 
 ```rust
-use rsntp::SntpClient;
+use rsntp::SntpClock;
 use std::time::SystemTime;
 
-let client = SntpClient::new();
-let result = client.synchronize("pool.ntp.org").unwrap();
+let clock = SntpClock::new();
+clock.synchronize("pool.ntp.org").unwrap();
 
-let now: SystemTime = result.datetime().into_system_time().unwrap();
+let now: SystemTime = clock.now();
 
 println!("Current time is: {:?}", now);
 ```
 
-You can also use the asynchronous API to do the same:
+You can also use the asynchronous API to do the same, with `AsyncSntpClock`:
 
 ```rust
-use rsntp::AsyncSntpClient;
+use rsntp::AsyncSntpClock;
 use std::time::SystemTime;
 
 async fn current_time() -> SystemTime {
-  let client = AsyncSntpClient::new();
-  let result = client.synchronize("pool.ntp.org").await.unwrap();
+  let clock = AsyncSntpClock::new();
+  clock.synchronize("pool.ntp.org").await.unwrap();
 
-  result.datetime().into_system_time().unwrap()
+  clock.now()
 }
 ```
+
+### Synchronized clock
+
+`SntpClock` and `AsyncSntpClock` are built on the low-level API: they are created from a client
+(`new()` uses `SntpClient::new()` / `AsyncSntpClient::new()`, `from()` takes any client) and
+synchronize through it. The clock reads the client's wall clock once and follows the time with
+the steady clock from then on; that is the local time of the clock. The client's wall clock is
+replaced with it, so the client measures the offset against it.
+
+The clock can be used as soon as it is created: until it is synchronized, it shows the local
+time. How a synchronization is applied is set by its `SntpClockSyncPolicy`. Currently there is
+one, `SntpClockSyncPolicy::Jump` (the default): each successful synchronization steps the clock to
+the server time, forwards or backwards. To synchronize only once, call `synchronize()` once. A failed
+synchronization returns the error and leaves the clock as it is, so it can be retried.
+
+The clock does not allocate. It is synchronized through a shared reference, so it can be read
+while a synchronization runs on another thread or in another task. Share it by reference, or put it
+in a `static`, e.g. to synchronize it from a spawned `tokio` task:
+
+```rust
+use rsntp::AsyncSntpClock;
+use std::sync::LazyLock;
+
+static CLOCK: LazyLock<AsyncSntpClock> = LazyLock::new(AsyncSntpClock::new);
+
+async fn start_synchronization() {
+  tokio::spawn(CLOCK.synchronize("pool.ntp.org"));
+}
+```
+
+### Low-level API
+
+If you do your own time keeping, use the clients directly. `synchronize()` returns a
+`SynchronizationResult`: the clock offset of the local wall clock (the system clock by default)
+against the server, the round trip delay and the server's metadata.
+
+```rust
+use rsntp::SntpClient;
+
+let client = SntpClient::new();
+let result = client.synchronize("pool.ntp.org").unwrap();
+
+let clock_offset = result.clock_offset();
+let sign = if clock_offset.signum() < 0 { "-" } else { "" };
+
+println!("Clock offset: {sign}{:?}", clock_offset.abs_as_std_duration());
+println!("Round trip delay: {:?}", result.round_trip_delay());
+```
+
+The offset is only valid for the wall clock as it was during the synchronization: if the system
+clock is set later, the offset no longer applies to it. `SntpClock` and `AsyncSntpClock` are not
+affected by that.
 
 ## API changes in version 5.0
 
@@ -59,10 +114,12 @@ and the wire format timestamp is available as `NtpTimestamp`:
   `abs_as_std_duration()` are still available, the latter can no longer fail. `as_secs_f64()` is
   removed, use `abs_as_std_duration()` with `signum()` instead. The conversion to
   `time::Duration` is now infallible (`From` instead of `TryInto`).
-* `datetime()` returns `NtpDate`, the synchronized time at the moment of the call. Call
-  `datetime()` again to get a later time, instead of converting the same value again.
-  `into_system_time()`, `unix_timestamp()` and `into_offset_date_time()` are still available.
-* `Config`, `SntpClient`, `AsyncSntpClient` and `SynchronizationResult` have type parameters for the
+* `SynchronizationResult` only reports the measurement, `datetime()` is removed. To keep the
+  synchronized time, use `SntpClock` (see [Synchronized clock](#synchronized-clock)): `now()`
+  returns `SystemTime`, `now_ntp()` returns `NtpDate`, which has `into_system_time()`,
+  `unix_timestamp()` and `into_offset_date_time()`. To do it yourself, add `clock_offset()` to a
+  reading of the system clock.
+* `Config`, `SntpClient` and `AsyncSntpClient` have type parameters for the
   clocks (see [Custom clocks](#custom-clocks)). They default to the clocks of the standard
   library, so code which does not name them keeps compiling.
 * `SntpClient` and `AsyncSntpClient` have a third type parameter for the UDP transport (see
@@ -76,15 +133,15 @@ corresponding `TryInto` implementations are gone. If you still need `chrono` typ
 through `std::time::SystemTime`, which `chrono` supports out of the box:
 
 ```rust
-let datetime: chrono::DateTime<chrono::Utc> = result.datetime().into_system_time()?.into();
+let datetime: chrono::DateTime<chrono::Utc> = clock.now().into();
 let clock_offset = chrono::Duration::from_std(result.clock_offset().abs_as_std_duration())?
     * result.clock_offset().signum();
 ```
 
 ## Support for the `time` crate
 
-`SynchronizationResult` returns time and date data in crate-independent types (`NtpDate` and
-`NtpDuration`), which can be converted to `std::time` types. Conversion to the types of the `time`
+`SntpClock` and `SynchronizationResult` return time and date data in crate-independent types
+(`NtpDate` and `NtpDuration`), which can be converted to `std::time` types. Conversion to the types of the `time`
 crate can be enabled with the `time` feature:
 
 ```toml
@@ -93,15 +150,12 @@ rsntp = { version = "4.1.2", features = ["time"] }
 ```
 
 ```rust
-use rsntp::SntpClient;
+use rsntp::SntpClock;
 
-let client = SntpClient::new();
-let result = client.synchronize("pool.ntp.org").unwrap();
+let clock = SntpClock::new();
+clock.synchronize("pool.ntp.org").unwrap();
 
-let utc_time = result
-  .datetime()
-  .into_offset_date_time()
-  .unwrap();
+let utc_time = clock.now_ntp().into_offset_date_time().unwrap();
 
 println!("UTC time is: {}", utc_time);
 ```
@@ -120,23 +174,23 @@ rsntp = { version = "4.1.2", default-features = false }
 
 ## System suspend
 
-`SynchronizationResult::datetime()` calculates the current time by adding the time elapsed since
-synchronization to the synchronized time. The elapsed time is measured with the steady clock
-(by default `std::time::Instant`), so changes to the system clock do not affect it. However, on
-some platforms (e.g. Linux and macOS) `std::time::Instant` does not advance while the system is
-suspended.
-If the system was suspended after synchronization, `datetime()` falls behind by the duration of
-the suspension, so synchronize again after the system resumes.
+`SntpClock` reads the system clock only when it is created, and calculates the current time by
+adding the time elapsed since then, measured with the steady clock (by default
+`std::time::Instant`), so changes to the system clock do not affect it. However, on some platforms
+(e.g. Linux and macOS) `std::time::Instant` does not advance while the system is suspended.
+If the system was suspended, the clock falls behind by the duration of the suspension, so
+synchronize it again after the system resumes.
 
 The same applies if the system is suspended during synchronization: if the server reply arrives
 before the suspension but is only read after resuming, the synchronization succeeds with a small
-round trip delay, but `datetime()` is already behind by the duration of the suspension.
+round trip delay, but the clock is still behind by the duration of the suspension.
 
 ## Custom clocks
 
-By default, `rsntp` reads the system clock (`std::time::SystemTime`) at the start of each
-synchronization (usually once, up to three times if a read takes longer than 1 ms), and measures
-the elapsed time with the steady clock (`std::time::Instant`).
+By default, `rsntp` reads the system clock (`std::time::SystemTime`) when an `SntpClock` is
+created and at the start of each synchronization of the low-level API (usually once, up to three
+times if a read takes longer than 1 ms), and measures the elapsed time with the steady clock
+(`std::time::Instant`).
 Where those are not available or not usable, e.g. on embedded systems, you can provide your own
 clocks by implementing the `WallClock` and `SteadyClock` traits.
 
@@ -149,7 +203,7 @@ the elapsed time as `std::time::Duration`. Rust does not allow implementing `Sub
 `u64`, so wrap the counter value into a newtype:
 
 ```rust
-use rsntp::{Config, NtpDate, SntpClient, SteadyClock, WallClock};
+use rsntp::{Config, NtpDate, SntpClient, SntpClock, SteadyClock, WallClock};
 use std::ops::Sub;
 use std::time::Duration;
 
@@ -190,11 +244,15 @@ impl WallClock for RealTimeClock {
 let config = Config::default()
   .wall_clock(RealTimeClock)
   .steady_clock(NanosecondCounter);
-let client = SntpClient::with_config(config);
-let result = client.synchronize("pool.ntp.org").unwrap();
+let clock = SntpClock::from(SntpClient::with_config(config));
+clock.synchronize("pool.ntp.org").unwrap();
 
-let unix_timestamp_utc = result.datetime().unix_timestamp().unwrap();
+let unix_timestamp_utc = clock.now_ntp().unix_timestamp().unwrap();
 ```
+
+The clocks are set in the `Config` of the client, for the low-level API and for an `SntpClock` or
+`AsyncSntpClock` created from the client alike (which reads the wall clock only once, when it is
+created).
 
 The custom clocks are not used for the timeout, that is measured by the transport (see
 [Custom transport](#custom-transport)).
@@ -272,6 +330,9 @@ let server: SocketAddr = "192.0.2.1:123".parse().unwrap();
 let result = client.synchronize(server).unwrap();
 ```
 
+An `SntpClock` (or, from an asynchronous client, an `AsyncSntpClock`) created from such a client
+synchronizes through its transport too.
+
 For a complete example see `examples/posix_sockets.rs`, which builds a transport on POSIX
 sockets, calling them through `libc`.
 
@@ -293,13 +354,12 @@ IPv4 address (0.0.0.0) by default. That might prevent synchronization with IPv6 
 To use IPv6, you need to set an IPv6 bind address:
 
 ```rust
-use rsntp::{Config, SntpClient};
+use rsntp::{Config, SntpClient, SntpClock};
 use std::net::Ipv6Addr;
 
 let config = Config::default().bind_address((Ipv6Addr::UNSPECIFIED, 0).into());
 let client = SntpClient::with_config(config);
 
-let result = client.synchronize("2.pool.ntp.org").unwrap();
-
-let unix_timestamp_utc = result.datetime().unix_timestamp();
+let clock = SntpClock::from(client);
+clock.synchronize("2.pool.ntp.org").unwrap();
 ```

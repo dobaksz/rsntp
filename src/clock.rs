@@ -1,4 +1,4 @@
-use crate::ntp_time::{NtpDate, NtpDuration};
+use crate::ntp_time::NtpDate;
 use std::ops::Sub;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,22 +10,23 @@ const MAX_SAMPLING_ATTEMPTS: usize = 3;
 
 /// A clock which tells the current date and time (UTC)
 ///
-/// It is read at the start of each synchronization, the time elapsed after that is measured with
-/// the [`SteadyClock`]. The default is [`StdWallClock`], which reads [`SystemTime`].
+/// The client reads it at the start of each synchronization, a [`SntpClock`] when it is created;
+/// the time elapsed after that is measured with the [`SteadyClock`]. The default is
+/// [`StdWallClock`], which reads [`SystemTime`].
 ///
 /// Each read is bracketed by two steady clock reads, to pair the date with the steady clock. If
 /// they are more than 1 ms apart, e.g. because the thread was paused, the wall clock is read
 /// again, up to three times per synchronization, and the most narrowly bracketed reading is used.
 /// So a wall clock which takes longer than 1 ms to read, e.g. a real-time clock on a slow bus, is
-/// read three times in each synchronization.
+/// read three times each time.
 ///
 /// The accuracy of the wall clock does not affect the synchronized time: its error is part of
-/// the clock offset reported by the server, so [`SynchronizationResult::datetime()`] compensates
-/// for it. It only has to be within about 68 years of the actual time, so that the NTP era can
+/// the clock offset reported by the server, so [`SntpClock::now()`] compensates for it. It only has to be within about 68 years of the actual time, so that the NTP era can
 /// be determined. A system without a real-time clock can return with a fixed date, e.g. the build
 /// date of the firmware.
 ///
-/// [`SynchronizationResult::datetime()`]: crate::SynchronizationResult::datetime
+/// [`SntpClock`]: crate::SntpClock
+/// [`SntpClock::now()`]: crate::SntpClock::now
 ///
 /// # Example
 ///
@@ -60,13 +61,12 @@ pub trait WallClock {
 /// be implemented for a primitive like `u64`, wrap a raw counter value into a newtype instead.
 /// The `Sub` implementation also takes care of the tick rate of the counter and of the
 /// wrap-around of a narrow counter, but the elapsed time must stay below the wrap-around period
-/// for as long as a [`SynchronizationResult`](crate::SynchronizationResult) is used.
+/// during a synchronization and for as long as a [`SntpClock`](crate::SntpClock) or an
+/// [`AsyncSntpClock`](crate::AsyncSntpClock) is used.
 ///
-/// Each synchronization works with its own clone of the clock, which is kept in the
-/// [`SynchronizationResult`](crate::SynchronizationResult), so it should be cheap to clone, e.g. a
-/// unit struct or a handle. Readings of different instances are never compared, so a clone may
-/// count from its own origin. Cloning a synchronization result clones the clock too: the new
-/// clone is anchored to the time of the original by reading both.
+/// Each synchronization of a client and each synchronized clock works with its own clone of the
+/// clock, so it should be cheap to clone, e.g. a unit struct or a handle. Readings of different
+/// instances are never compared, so a clone may count from its own origin.
 ///
 /// # Example
 ///
@@ -140,13 +140,21 @@ impl SteadyClock for StdSteadyClock {
 ///
 /// It only compares readings of its own steady clock instance, never readings of different
 /// clones, so clones of the steady clock may count from different origins.
-pub(crate) struct Clock<S: SteadyClock> {
+///
+/// The clients start one per synchronization and take the request and reply times from it.
+/// [`SntpClock`](crate::SntpClock) and [`AsyncSntpClock`](crate::AsyncSntpClock) start one as
+/// their local time and make it the wall clock of their client (it implements [`WallClock`]), so
+/// the clock offsets the client measures are relative to the clock they are applied to.
+///
+/// It is not `Clone`: a clone of the steady clock may count from another origin, so a clone would
+/// have to be re-anchored by reading both, which is inaccurate if the thread is paused meanwhile.
+pub(crate) struct LocalClock<S: SteadyClock> {
     steady_clock: S,
     start_date: NtpDate,
     start_steady_time: S::Timestamp,
 }
 
-impl<S: SteadyClock> Clock<S> {
+impl<S: SteadyClock> LocalClock<S> {
     /// Starts the clock at the current time of the wall clock
     ///
     /// The wall clock read is bracketed by two steady clock reads, and the wall clock time is
@@ -156,7 +164,7 @@ impl<S: SteadyClock> Clock<S> {
     /// used.
     ///
     /// The steady clock is cloned first and only the clone, which the clock keeps, is read.
-    pub fn start<W: WallClock>(wall_clock: &W, steady_clock: &S) -> Clock<S> {
+    pub fn start<W: WallClock>(wall_clock: &W, steady_clock: &S) -> LocalClock<S> {
         Self::start_with(|| wall_clock.now(), S::now, steady_clock.clone())
     }
 
@@ -165,7 +173,7 @@ impl<S: SteadyClock> Clock<S> {
         mut read_wall_clock: impl FnMut() -> NtpDate,
         mut read_steady_clock: impl FnMut(&S) -> S::Timestamp,
         steady_clock: S,
-    ) -> Clock<S> {
+    ) -> LocalClock<S> {
         let mut sample = || {
             let steady_before = read_steady_clock(&steady_clock);
             let date = read_wall_clock();
@@ -190,7 +198,7 @@ impl<S: SteadyClock> Clock<S> {
             }
         }
 
-        Clock {
+        LocalClock {
             steady_clock,
             start_date: best_date,
             start_steady_time: best_steady_time,
@@ -199,8 +207,8 @@ impl<S: SteadyClock> Clock<S> {
 
     /// Creates a clock which showed `date` when the steady clock was at `steady_time`
     #[cfg(test)]
-    pub fn new(steady_clock: S, date: NtpDate, steady_time: S::Timestamp) -> Clock<S> {
-        Clock {
+    pub fn new(steady_clock: S, date: NtpDate, steady_time: S::Timestamp) -> LocalClock<S> {
+        LocalClock {
             steady_clock,
             start_date: date,
             start_steady_time: steady_time,
@@ -216,36 +224,17 @@ impl<S: SteadyClock> Clock<S> {
     }
 }
 
-impl<S: SteadyClock> Clone for Clock<S> {
-    /// Clones the steady clock and anchors the new clock to the current time of this one
-    ///
-    /// The clone may count from a different origin, so the start reading of this clock can't be
-    /// reused. Instead, the clone is read between two readings of this clock, and is paired with
-    /// their midpoint.
-    fn clone(&self) -> Clock<S> {
-        let steady_clock = self.steady_clock.clone();
-
-        let date_before = self.now();
-        let start_steady_time = steady_clock.now();
-        let date_after = self.now();
-
-        let start_date = date_after
-            .checked_duration_since(date_before)
-            .map_or(date_before, |window| {
-                date_before + NtpDuration::from_raw(window.to_raw() / 2)
-            });
-
-        Clock {
-            steady_clock,
-            start_date,
-            start_steady_time,
-        }
+impl<S: SteadyClock> WallClock for LocalClock<S> {
+    /// Returns with the start date plus the time elapsed on the steady clock
+    fn now(&self) -> NtpDate {
+        LocalClock::now(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ntp_time::NtpDuration;
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -253,7 +242,7 @@ mod tests {
     fn now_follows_steady_clock() {
         let date = NtpDate::UNIX_EPOCH + NtpDuration::from_secs(1_000_000);
         let steady_time = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
-        let clock = Clock::new(StdSteadyClock, date, steady_time);
+        let clock = LocalClock::new(StdSteadyClock, date, steady_time);
 
         let now = clock.now();
         let elapsed = steady_time.elapsed();
@@ -265,7 +254,7 @@ mod tests {
     #[test]
     fn now_never_goes_backwards() {
         let start = NtpDate::UNIX_EPOCH + NtpDuration::from_secs(1_000_000);
-        let clock = Clock::new(StdSteadyClock, start, Instant::now());
+        let clock = LocalClock::new(StdSteadyClock, start, Instant::now());
 
         let now_1 = clock.now();
         let now_2 = clock.now();
@@ -309,7 +298,7 @@ mod tests {
 
         let date = NtpDate::UNIX_EPOCH + NtpDuration::from_secs(1_000_000);
         let counter = Rc::new(Cell::new(u32::MAX - 999_999));
-        let clock = Clock::start(&FixedWallClock(date), &Counter(counter.clone()));
+        let clock = LocalClock::start(&FixedWallClock(date), &Counter(counter.clone()));
 
         assert_eq!(clock.now(), date);
 
@@ -320,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn steady_clock_clones_with_own_origin_are_not_mixed() {
+    fn wall_clock_is_read_once() {
         #[derive(Clone, Copy)]
         struct Nanos(u64);
 
@@ -328,60 +317,46 @@ mod tests {
             type Output = Duration;
 
             fn sub(self, earlier: Nanos) -> Duration {
-                // Panics if a reading of another instance with a later origin is subtracted
-                Duration::from_nanos(self.0.checked_sub(earlier.0).unwrap())
+                Duration::from_nanos(self.0 - earlier.0)
             }
         }
 
-        // Counts nanoseconds of a shared hardware counter since the instance was created
-        struct OwnOriginCounter {
-            hardware: Rc<Cell<u64>>,
-            origin: u64,
-        }
+        #[derive(Clone)]
+        struct Counter(Rc<Cell<u64>>);
 
-        impl Clone for OwnOriginCounter {
-            fn clone(&self) -> OwnOriginCounter {
-                OwnOriginCounter {
-                    hardware: self.hardware.clone(),
-                    origin: self.hardware.get(),
-                }
-            }
-        }
-
-        impl SteadyClock for OwnOriginCounter {
+        impl SteadyClock for Counter {
             type Timestamp = Nanos;
 
             fn now(&self) -> Nanos {
-                Nanos(self.hardware.get() - self.origin)
+                Nanos(self.0.get())
             }
         }
 
-        struct FixedWallClock(NtpDate);
+        // Counts its reads, and jumps a day ahead after the first one
+        struct JumpingWallClock(Cell<u32>);
 
-        impl WallClock for FixedWallClock {
+        impl WallClock for JumpingWallClock {
             fn now(&self) -> NtpDate {
-                self.0
+                self.0.set(self.0.get() + 1);
+                NtpDate::UNIX_EPOCH
+                    + NtpDuration::from_secs(1_000_000 + 86_400 * (self.0.get() as i32 - 1))
             }
         }
 
         let date = NtpDate::UNIX_EPOCH + NtpDuration::from_secs(1_000_000);
-        let hardware = Rc::new(Cell::new(0));
-        let steady_clock = OwnOriginCounter {
-            hardware: hardware.clone(),
-            origin: 0,
-        };
-        hardware.set(5_000_000_000);
+        let counter = Rc::new(Cell::new(0));
+        let wall_clock = JumpingWallClock(Cell::new(0));
+        let clock = LocalClock::start(&wall_clock, &Counter(counter.clone()));
+        counter.set(2_000_000_000);
 
-        let clock = Clock::start(&FixedWallClock(date), &steady_clock);
-        hardware.set(hardware.get() + 1_000_000_000);
+        // Read as a wall clock, as the client of a synchronized clock does
+        assert_eq!(WallClock::now(&clock), date + NtpDuration::from_secs(2));
+        assert_eq!(wall_clock.0.get(), 1);
 
-        assert_eq!(clock.now(), date + NtpDuration::from_secs(1));
+        counter.set(counter.get() + 1_000_000_000);
 
-        let cloned = clock.clone();
-        hardware.set(hardware.get() + 2_000_000_000);
-
-        assert_eq!(clock.now(), date + NtpDuration::from_secs(3));
-        assert_eq!(cloned.now(), date + NtpDuration::from_secs(3));
+        assert_eq!(WallClock::now(&clock), date + NtpDuration::from_secs(3));
+        assert_eq!(wall_clock.0.get(), 1);
     }
 
     #[test]
@@ -391,7 +366,7 @@ mod tests {
         let mut steady_times = vec![base, base + Duration::from_micros(100)].into_iter();
         let mut wall_clock_reads = 0;
 
-        let clock = Clock::start_with(
+        let clock = LocalClock::start_with(
             || {
                 wall_clock_reads += 1;
                 date
@@ -422,7 +397,7 @@ mod tests {
         .into_iter();
         let mut dates = vec![date_1, date_2].into_iter();
 
-        let clock = Clock::start_with(
+        let clock = LocalClock::start_with(
             || dates.next().unwrap(),
             |_| steady_times.next().unwrap(),
             StdSteadyClock,
@@ -453,7 +428,7 @@ mod tests {
         let mut dates = vec![date_1, date_2, date_3].into_iter();
         let mut wall_clock_reads = 0;
 
-        let clock = Clock::start_with(
+        let clock = LocalClock::start_with(
             || {
                 wall_clock_reads += 1;
                 dates.next().unwrap()

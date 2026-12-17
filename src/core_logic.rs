@@ -1,4 +1,3 @@
-use crate::clock::{Clock, SteadyClock};
 use crate::error::{KissCode, ProtocolError, SynchronizationError};
 use crate::ntp_time::{NtpDate, NtpDuration, NtpTimestamp};
 use crate::packet::{LeapIndicator, Mode, Packet, ReferenceIdentifier};
@@ -42,25 +41,18 @@ impl Request {
     }
 }
 
-pub struct Reply<S: SteadyClock> {
+pub struct Reply {
     request: Packet,
     reply: Packet,
     reply_timestamp: NtpTimestamp,
-    clock: Clock<S>,
 }
 
-impl<S: SteadyClock> Reply<S> {
-    pub fn new_with_reply_time(
-        request: Request,
-        reply: Packet,
-        reply_time: NtpDate,
-        clock: Clock<S>,
-    ) -> Reply<S> {
+impl Reply {
+    pub fn new_with_reply_time(request: Request, reply: Packet, reply_time: NtpDate) -> Reply {
         Reply {
             request: request.into_packet(),
             reply,
             reply_timestamp: reply_time.timestamp(),
-            clock,
         }
     }
 
@@ -76,16 +68,13 @@ impl<S: SteadyClock> Reply<S> {
         bytes_received: usize,
         server_address: SocketAddr,
         reply_time: NtpDate,
-        clock: Clock<S>,
-    ) -> Result<Reply<S>, ProtocolError> {
+    ) -> Result<Reply, ProtocolError> {
         let reply = Packet::from_bytes(
             &receive_buffer[..bytes_received.min(receive_buffer.len())],
             server_address,
         )?;
 
-        Ok(Reply::new_with_reply_time(
-            request, reply, reply_time, clock,
-        ))
+        Ok(Reply::new_with_reply_time(request, reply, reply_time))
     }
 
     fn check(&self) -> Result<(), ProtocolError> {
@@ -113,7 +102,7 @@ impl<S: SteadyClock> Reply<S> {
         Ok(())
     }
 
-    pub fn process(self) -> Result<SynchronizationResult<S>, SynchronizationError> {
+    pub fn process(self) -> Result<SynchronizationResult, SynchronizationError> {
         self.check()?;
 
         // RFC 5905 naming: T1 = originate, T2 = receive, T3 = transmit, T4 = destination (reply).
@@ -145,7 +134,6 @@ impl<S: SteadyClock> Reply<S> {
             self.reply.reference_identifier.clone(),
             self.reply.li,
             self.reply.stratum,
-            self.clock,
         ))
     }
 }
@@ -153,7 +141,6 @@ impl<S: SteadyClock> Reply<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::StdSteadyClock;
     use std::time::SystemTime;
 
     macro_rules! assert_between {
@@ -196,11 +183,6 @@ mod tests {
             request,
             reply_packet,
             NtpDate::from_system_time(now + std::time::Duration::from_millis(200)),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         );
 
         let result = reply.process().unwrap();
@@ -250,16 +232,8 @@ mod tests {
             .timestamp(),
         };
 
-        let reply = Reply::new_with_reply_time(
-            request,
-            reply_packet,
-            NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
-        );
+        let reply =
+            Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now));
 
         let result = reply.process();
 
@@ -288,16 +262,8 @@ mod tests {
             transmit_timestamp: NtpTimestamp::ZERO,
         };
 
-        let reply = Reply::new_with_reply_time(
-            request,
-            reply_packet,
-            NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
-        );
+        let reply =
+            Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now));
 
         let result = reply.process();
 
@@ -323,18 +289,9 @@ mod tests {
         let reply_packet = Packet::from_bytes(&raw, "127.0.0.1:123".parse().unwrap()).unwrap();
         assert!(reply_packet.transmit_timestamp.is_zero());
 
-        let err = Reply::new_with_reply_time(
-            request,
-            reply_packet,
-            NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
-        )
-        .process()
-        .unwrap_err();
+        let err = Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now))
+            .process()
+            .unwrap_err();
 
         assert!(matches!(
             err,
@@ -385,11 +342,6 @@ mod tests {
             buffer.len(),
             "127.0.0.1:123".parse().unwrap(),
             NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         )
         .unwrap()
         .process()
@@ -425,18 +377,9 @@ mod tests {
             .timestamp(),
         };
 
-        let err = Reply::new_with_reply_time(
-            request,
-            reply_packet,
-            NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
-        )
-        .process()
-        .unwrap_err();
+        let err = Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now))
+            .process()
+            .unwrap_err();
 
         assert!(matches!(
             err,
@@ -469,18 +412,9 @@ mod tests {
             .timestamp(),
         };
 
-        let err = Reply::new_with_reply_time(
-            request,
-            reply_packet,
-            NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
-        )
-        .process()
-        .unwrap_err();
+        let err = Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now))
+            .process()
+            .unwrap_err();
 
         assert!(matches!(
             err,
@@ -513,16 +447,8 @@ mod tests {
             .timestamp(),
         };
 
-        let reply = Reply::new_with_reply_time(
-            request,
-            reply_packet,
-            NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
-        );
+        let reply =
+            Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now));
 
         let result = reply.process();
 
@@ -554,16 +480,8 @@ mod tests {
             .timestamp(),
         };
 
-        let reply = Reply::new_with_reply_time(
-            request,
-            reply_packet,
-            NtpDate::from_system_time(now),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
-        );
+        let reply =
+            Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now));
 
         let err = reply.process().unwrap_err();
 
@@ -598,11 +516,6 @@ mod tests {
             request,
             reply_packet,
             NtpDate::from_system_time(now + std::time::Duration::from_secs(3)),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         )
         .process()
         .unwrap();
@@ -634,11 +547,6 @@ mod tests {
             request,
             reply_packet,
             NtpDate::from_system_time(now + std::time::Duration::from_secs(2)),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         )
         .process()
         .unwrap();
@@ -685,11 +593,6 @@ mod tests {
             request,
             reply_packet,
             NtpDate::from_system_time(now + std::time::Duration::from_millis(200)),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         )
         .process()
         .unwrap();
@@ -736,11 +639,6 @@ mod tests {
             request,
             reply_packet,
             NtpDate::from_system_time(now + std::time::Duration::from_secs(4)),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         )
         .process()
         .unwrap();
@@ -777,11 +675,6 @@ mod tests {
             request,
             reply_packet,
             NtpDate::from_system_time(now + std::time::Duration::from_secs(4)),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         )
         .process()
         .unwrap();
@@ -814,18 +707,10 @@ mod tests {
                 transmit_timestamp: t1,
             };
 
-            let result = Reply::new_with_reply_time(
-                request,
-                reply_packet,
-                NtpDate::from_system_time(now),
-                Clock::new(
-                    StdSteadyClock,
-                    NtpDate::from_system_time(now),
-                    std::time::Instant::now(),
-                ),
-            )
-            .process()
-            .unwrap();
+            let result =
+                Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now))
+                    .process()
+                    .unwrap();
 
             assert_eq!(result.clock_offset(), NtpDuration::from_raw(expected));
         }
@@ -863,18 +748,10 @@ mod tests {
                 ),
             };
 
-            let result = Reply::new_with_reply_time(
-                request,
-                reply_packet,
-                NtpDate::from_system_time(now),
-                Clock::new(
-                    StdSteadyClock,
-                    NtpDate::from_system_time(now),
-                    std::time::Instant::now(),
-                ),
-            )
-            .process()
-            .unwrap();
+            let result =
+                Reply::new_with_reply_time(request, reply_packet, NtpDate::from_system_time(now))
+                    .process()
+                    .unwrap();
 
             assert_eq!(result.clock_offset(), expected);
         }
@@ -949,11 +826,6 @@ mod tests {
                             NtpDate::from_system_time(
                                 now + std::time::Duration::from_secs(2 * network + processing),
                             ),
-                            Clock::new(
-                                StdSteadyClock,
-                                NtpDate::from_system_time(now),
-                                std::time::Instant::now(),
-                            ),
                         )
                         .process()
                         .unwrap();
@@ -991,11 +863,6 @@ mod tests {
             request,
             reply_packet,
             NtpDate::from_system_time(now + std::time::Duration::from_secs(i32::MAX as u64)),
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(now),
-                std::time::Instant::now(),
-            ),
         )
         .process()
         .unwrap_err();

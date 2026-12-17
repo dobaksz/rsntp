@@ -1,66 +1,54 @@
-use crate::clock::{Clock, StdSteadyClock, SteadyClock};
-use crate::ntp_time::{NtpDate, NtpDuration};
+use crate::ntp_time::NtpDuration;
 use crate::packet::{LeapIndicator, ReferenceIdentifier};
 
-/// Results of a synchronization.
+/// Results of a synchronization (low-level API)
 ///
-/// If you just simply need a fairly accurate SNTP time then check the `datetime()` method. Other methods
-/// provide more detailed information about the outcome of the synchronization and might need deeper
-/// knwoledge about  SNTP protocol internals.
-///
-/// The type parameter is the [`SteadyClock`] of the client, which [`datetime()`](Self::datetime)
-/// uses to measure the time elapsed since the synchronization.
-#[derive(Clone)]
-pub struct SynchronizationResult<S: SteadyClock = StdSteadyClock> {
+/// It is the measurement of a single request-reply exchange with the server: the offset of the
+/// local clock against the server, the round trip delay and the server's metadata. It does not keep
+/// time itself. To get the current time, add [`clock_offset()`](Self::clock_offset) to a reading of
+/// the wall clock the measurement was made against, or use [`SntpClock`](crate::SntpClock), which
+/// does that for you.
+#[derive(Clone, Debug)]
+pub struct SynchronizationResult {
     clock_offset: NtpDuration,
     round_trip_delay: NtpDuration,
     reference_identifier: ReferenceIdentifier,
     leap_indicator: LeapIndicator,
     stratum: u8,
-    clock: Clock<S>,
 }
 
-// The clock is an internal detail, so it is left out of the debug output
-impl<S: SteadyClock> std::fmt::Debug for SynchronizationResult<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SynchronizationResult")
-            .field("clock_offset", &self.clock_offset)
-            .field("round_trip_delay", &self.round_trip_delay)
-            .field("reference_identifier", &self.reference_identifier)
-            .field("leap_indicator", &self.leap_indicator)
-            .field("stratum", &self.stratum)
-            .finish()
-    }
-}
-
-impl<S: SteadyClock> SynchronizationResult<S> {
+impl SynchronizationResult {
     pub(crate) fn new(
         clock_offset: NtpDuration,
         round_trip_delay: NtpDuration,
         reference_identifier: ReferenceIdentifier,
         leap_indicator: LeapIndicator,
         stratum: u8,
-        clock: Clock<S>,
-    ) -> SynchronizationResult<S> {
+    ) -> SynchronizationResult {
         SynchronizationResult {
             clock_offset,
             round_trip_delay,
             reference_identifier,
             leap_indicator,
             stratum,
-            clock,
         }
     }
 
     /// Returns with the offset between server and local clock.
     ///
-    /// It is a signed duration, negative value means the local clock is ahead.
+    /// It is the server time minus the local time, a signed duration: a negative value means the
+    /// local clock is ahead. The local clock is the wall clock of the client's [`Config`] (by
+    /// default the system clock), as read at the start of the synchronization, so the server time
+    /// is that wall clock's reading plus the offset (as long as the wall clock is not adjusted).
+    ///
+    /// [`Config`]: crate::Config
     ///
     /// # Example
     ///
-    /// Print the synchronized local time using clock offset:
+    /// Print the clock offset and the corrected system time:
     /// ```no_run
-    /// use rsntp::SntpClient;
+    /// use rsntp::{NtpDate, SntpClient};
+    /// use std::time::SystemTime;
     ///
     /// let client = SntpClient::new();
     /// let result = client.synchronize("pool.ntp.org").unwrap();
@@ -69,6 +57,9 @@ impl<S: SteadyClock> SynchronizationResult<S> {
     /// let sign = if clock_offset.signum() < 0 { "-" } else { "" };
     ///
     /// println!("Clock offset: {sign}{:?}", clock_offset.abs_as_std_duration());
+    ///
+    /// let now = NtpDate::from_system_time(SystemTime::now()) + clock_offset;
+    /// println!("Current time: {:?}", now.into_system_time().unwrap());
     /// ```
     pub fn clock_offset(&self) -> NtpDuration {
         self.clock_offset
@@ -119,30 +110,6 @@ impl<S: SteadyClock> SynchronizationResult<S> {
     /// ```
     pub fn reference_identifier(&self) -> &ReferenceIdentifier {
         &self.reference_identifier
-    }
-
-    /// Returns with the current UTC date and time, based on the synchronized SNTP timestamp.
-    ///
-    /// This is the current UTC date and time, calculated by adding the clock offset to the local time.
-    /// The local time is the time of the synchronization plus the time elapsed since then, measured
-    /// with the steady clock, so changes to the wall clock after synchronization do not affect it.
-    ///
-    /// The time is calculated when this method is called, so calling it again later returns with
-    /// a later time.
-    ///
-    /// # Example
-    ///
-    /// Calcuating synchronized local time:
-    /// ```no_run
-    /// use rsntp::SntpClient;
-    ///
-    /// let client = SntpClient::new();
-    /// let result = client.synchronize("pool.ntp.org").unwrap();
-    ///
-    /// let unix_timetamp_utc = result.datetime().unix_timestamp().unwrap();
-    /// ```
-    pub fn datetime(&self) -> NtpDate {
-        self.clock.now() + self.clock_offset
     }
 
     /// Returns with the leap indicator
@@ -199,119 +166,6 @@ impl<S: SteadyClock> SynchronizationResult<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ops::Sub;
-    use std::time::{Duration, Instant, SystemTime};
-
-    #[test]
-    fn synchronization_result_datetime_follows_steady_clock() {
-        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let steady_time = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
-        let result = SynchronizationResult::new(
-            NtpDuration::from_secs(5),
-            NtpDuration::from_raw(1 << 28),
-            ReferenceIdentifier::Empty,
-            LeapIndicator::NoWarning,
-            1,
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(system_time),
-                steady_time,
-            ),
-        );
-
-        let timestamp = result.datetime().unix_timestamp().unwrap();
-        let elapsed = steady_time.elapsed();
-
-        assert!(timestamp >= Duration::from_secs(1_000_015));
-        assert!(timestamp <= Duration::from_secs(1_000_005) + elapsed);
-    }
-
-    #[test]
-    fn synchronization_result_datetime_applies_negative_offset() {
-        let system_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let steady_time = Instant::now();
-        let result = SynchronizationResult::new(
-            -NtpDuration::from_secs(3600),
-            NtpDuration::ZERO,
-            ReferenceIdentifier::Empty,
-            LeapIndicator::NoWarning,
-            1,
-            Clock::new(
-                StdSteadyClock,
-                NtpDate::from_system_time(system_time),
-                steady_time,
-            ),
-        );
-
-        let converted = result.datetime().into_system_time().unwrap();
-        let elapsed = steady_time.elapsed();
-
-        let expected = system_time - Duration::from_secs(3600);
-        assert!(converted >= expected);
-        assert!(converted <= expected + elapsed);
-    }
-
-    #[test]
-    fn synchronization_result_datetime_advances_between_calls() {
-        let result = SynchronizationResult::new(
-            NtpDuration::ZERO,
-            NtpDuration::ZERO,
-            ReferenceIdentifier::Empty,
-            LeapIndicator::NoWarning,
-            1,
-            Clock::new(StdSteadyClock, NtpDate::UNIX_EPOCH, Instant::now()),
-        );
-
-        let datetime_1 = result.datetime();
-        std::thread::sleep(Duration::from_millis(10));
-        let datetime_2 = result.datetime();
-
-        assert!(
-            datetime_2.checked_duration_since(datetime_1).unwrap()
-                >= NtpDuration::from_raw((1 << 32) / 100)
-        );
-    }
-
-    #[test]
-    fn synchronization_result_datetime_uses_custom_steady_clock() {
-        #[derive(Clone, Copy)]
-        struct Nanos(u64);
-
-        impl Sub for Nanos {
-            type Output = Duration;
-
-            fn sub(self, earlier: Nanos) -> Duration {
-                Duration::from_nanos(self.0 - earlier.0)
-            }
-        }
-
-        #[derive(Clone)]
-        struct FixedSteadyClock(Nanos);
-
-        impl SteadyClock for FixedSteadyClock {
-            type Timestamp = Nanos;
-
-            fn now(&self) -> Nanos {
-                self.0
-            }
-        }
-
-        let date = NtpDate::UNIX_EPOCH + NtpDuration::from_secs(1_000_000);
-        let result = SynchronizationResult::new(
-            NtpDuration::from_secs(5),
-            NtpDuration::ZERO,
-            ReferenceIdentifier::Empty,
-            LeapIndicator::NoWarning,
-            1,
-            Clock::new(
-                FixedSteadyClock(Nanos(3_000_000_000)),
-                date,
-                Nanos(1_000_000_000),
-            ),
-        );
-
-        assert_eq!(result.datetime(), date + NtpDuration::from_secs(7));
-    }
 
     #[test]
     fn synchronization_result_returns_durations() {
@@ -321,7 +175,6 @@ mod tests {
             ReferenceIdentifier::Empty,
             LeapIndicator::NoWarning,
             1,
-            Clock::new(StdSteadyClock, NtpDate::UNIX_EPOCH, Instant::now()),
         );
 
         assert_eq!(result.clock_offset(), NtpDuration::from_raw(-5));
